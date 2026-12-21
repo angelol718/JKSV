@@ -1,6 +1,8 @@
 [submodule "Libraries/FsLib"]
 	path = Libraries/FsLib
-	url = https://github.com/J-D-K/FsLib.git
+	url = https://github.com/angelol718/FsLib.git
+	branch = jksv-peer-fixes
 [submodule "Libraries/SDLLib"]
 	path = Libraries/SDLLib
-	url = https://github.com/J-D-K/SDLLib.git
+	url = https://github.com/angelol718/SDLLib.git
+	branch = jksv-peer-fixes
