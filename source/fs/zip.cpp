@@ -52,9 +52,21 @@ static void zip_read_thread_function(sys::threadpool::JobData jobData)
     for (int64_t i = 0; i < fileSize;)
     {
         auto chunkBuffer = std::make_unique<sys::Byte[]>(SIZE_ZIP_BUFFER);
-        ssize_t readSize = source.read(chunkBuffer.get(), SIZE_ZIP_BUFFER);
+        const ssize_t readSize = source.read(chunkBuffer.get(), SIZE_ZIP_BUFFER);
+        if (readSize <= 0)
+        {
+            // A failed or short read would otherwise loop forever. Log it and push an empty buffer so the writer stops.
+            logger::log("fs::copy_directory_to_zip: read failed at offset %lld of %lld (%lld, %s)",
+                        static_cast<long long>(i),
+                        static_cast<long long>(fileSize),
+                        static_cast<long long>(readSize),
+                        fslib::error::get_string());
+            auto endBuffer = std::make_unique<sys::Byte[]>(1);
+            while (!bufferQueue.try_push(endBuffer, 0)) { BufferQueue::default_delay(); }
+            return;
+        }
 
-        while (!bufferQueue.try_push(chunkBuffer, readSize)) { BufferQueue::default_delay(); }
+        while (!bufferQueue.try_push(chunkBuffer, static_cast<size_t>(readSize))) { BufferQueue::default_delay(); }
         i += readSize;
     }
 }
@@ -71,9 +83,21 @@ static void unzip_read_thread_function(sys::threadpool::JobData jobData)
     for (int64_t i = 0; i < fileSize;)
     {
         auto chunkBuffer = std::make_unique<sys::Byte[]>(SIZE_UNZIP_BUFFER);
-        ssize_t readSize = unzip.read(chunkBuffer.get(), SIZE_UNZIP_BUFFER);
+        const ssize_t readSize = unzip.read(chunkBuffer.get(), SIZE_UNZIP_BUFFER);
+        if (readSize <= 0)
+        {
+            // A failed or short read would otherwise loop forever. Log it and push an empty buffer so the writer stops.
+            logger::log("fs::copy_zip_to_directory: read failed at offset %lld of %lld (%lld, %s)",
+                        static_cast<long long>(i),
+                        static_cast<long long>(fileSize),
+                        static_cast<long long>(readSize),
+                        "unzReadCurrentFile");
+            auto endBuffer = std::make_unique<sys::Byte[]>(1);
+            while (!bufferQueue.try_push(endBuffer, 0)) { BufferQueue::default_delay(); }
+            return;
+        }
 
-        while (!bufferQueue.try_push(chunkBuffer, readSize)) { BufferQueue::default_delay(); }
+        while (!bufferQueue.try_push(chunkBuffer, static_cast<size_t>(readSize))) { BufferQueue::default_delay(); }
         i += readSize;
     }
 }
@@ -119,6 +143,7 @@ void fs::copy_directory_to_zip(const fslib::Path &source, fs::MiniZip &dest, sys
                 while (!bufferQueue.get_front(queuePair)) { BufferQueue::default_delay(); }
 
                 auto &[buffer, bufferSize] = queuePair;
+                if (bufferSize == 0) { break; } // Reader hit an error.
                 dest.write(buffer.get(), bufferSize);
 
                 i += bufferSize;
@@ -185,6 +210,7 @@ void fs::copy_zip_to_directory(fs::MiniUnzip &unzip, const fslib::Path &dest, in
             while (!bufferQueue.get_front(queuePair)) { BufferQueue::default_delay(); }
 
             auto &[buffer, bufferSize] = queuePair;
+            if (bufferSize == 0) { break; } // Reader hit an error.
             const bool commitNeeded    = needCommits && journalCount + static_cast<int64_t>(bufferSize) >= journalSize;
             if (commitNeeded)
             {
