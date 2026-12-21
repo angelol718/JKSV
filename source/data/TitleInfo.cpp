@@ -7,7 +7,13 @@
 #include "logging/logger.hpp"
 #include "stringutil.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <vector>
+#include <zlib.h>
+
+/// @brief Decompresses the NACP title block in place if the title uses the [21.0.0+] compressed format. Defined at bottom.
+static void decompress_nacp_titles(NacpStruct &nacp, uint64_t applicationID) noexcept;
 
 //                      ---- Construction ----
 
@@ -25,6 +31,7 @@ data::TitleInfo::TitleInfo(uint64_t applicationID) noexcept
                                                                                 &m_data,
                                                                                 SIZE_CTRL_DATA,
                                                                                 &controlSize));
+    if (!isSystem && !getError) { decompress_nacp_titles(m_data.nacp, m_applicationID); }
     const bool entryError = !getError && error::libnx(nacpGetLanguageEntry(&m_data.nacp, &m_entry));
     if (isSystem || getError)
     {
@@ -47,6 +54,8 @@ data::TitleInfo::TitleInfo(uint64_t applicationID, NsApplicationControlData &con
     , m_data(controlData)
     , m_hasData(true)
 {
+    // Cached or SVI control data may still hold the compressed title block.
+    decompress_nacp_titles(m_data.nacp, m_applicationID);
     const bool entryError = error::libnx(nacpGetLanguageEntry(&m_data.nacp, &m_entry));
     if (entryError)
     {
@@ -229,4 +238,54 @@ bool data::TitleInfo::get_english_title(const char **titleOut) const noexcept
     *titleOut = enUsLength >= enGbLength ? enUs : enGb;
 
     return true;
+}
+
+static void decompress_nacp_titles(NacpStruct &nacp, uint64_t applicationID) noexcept
+{
+    // TitlesDataFormat [21.0.0+]: 0 = plain array of 16 entries, 1 = Deflate. libnx doesn't name this byte yet.
+    static constexpr size_t OFFSET_TITLES_DATA_FORMAT = 0x3215;
+    static constexpr uint8_t FORMAT_DEFLATE           = 1;
+    // Compressed layout inside lang[]: u16 little-endian DataSize, then raw Deflate data (no zlib header).
+    static constexpr size_t SIZE_HEADER     = 2;
+    static constexpr size_t SIZE_TITLES     = sizeof(nacp.lang);          // 0x3000, 16 entries.
+    static constexpr size_t SIZE_DECOMPRESS = sizeof(NacpLanguageEntry) * 32; // Room for newer languages (Polish, Thai...).
+
+    uint8_t *raw = reinterpret_cast<uint8_t *>(&nacp);
+    if (raw[OFFSET_TITLES_DATA_FORMAT] != FORMAT_DEFLATE) { return; }
+
+    const uint8_t *titles   = reinterpret_cast<const uint8_t *>(nacp.lang);
+    const size_t dataSize   = titles[0] | (titles[1] << 8);
+    if (dataSize == 0 || dataSize > SIZE_TITLES - SIZE_HEADER)
+    {
+        logger::log("NACP %016lX: invalid compressed title size 0x%zX", applicationID, dataSize);
+        return;
+    }
+
+    std::vector<uint8_t> output(SIZE_DECOMPRESS, 0);
+    z_stream stream{};
+    stream.next_in   = const_cast<Bytef *>(titles + SIZE_HEADER);
+    stream.avail_in  = static_cast<uInt>(dataSize);
+    stream.next_out  = output.data();
+    stream.avail_out = static_cast<uInt>(output.size());
+
+    if (inflateInit2(&stream, -MAX_WBITS) != Z_OK)
+    {
+        logger::log("NACP %016lX: inflateInit2 failed", applicationID);
+        return;
+    }
+    const int result        = inflate(&stream, Z_FINISH);
+    const size_t outputSize = stream.total_out;
+    inflateEnd(&stream);
+
+    // Z_BUF_ERROR only means there was more than our buffer holds; the first 16 entries are still complete.
+    if ((result != Z_STREAM_END && result != Z_BUF_ERROR) || outputSize == 0)
+    {
+        logger::log("NACP %016lX: title inflate failed (%d)", applicationID, result);
+        return;
+    }
+
+    // Entries keep the same order, so the first 16 map straight onto lang[]. Extra entries (16+) are dropped.
+    std::memset(nacp.lang, 0x00, SIZE_TITLES);
+    std::memcpy(nacp.lang, output.data(), std::min(outputSize, SIZE_TITLES));
+    raw[OFFSET_TITLES_DATA_FORMAT] = 0; // Now a plain array, so the cache stores it decompressed.
 }
