@@ -15,8 +15,18 @@
 
 #include <string_view>
 
+namespace
+{
+    /// @brief JKSV Peer releases live on the fork, not upstream. Upstream JKSV.nro would overwrite JKSV-Peer.nro.
+    constexpr const char *URL_GIT_API = "https://api.github.com/repos/angelol718/JKSV/releases/latest";
+
+    /// @brief Name of the release asset to download.
+    constexpr const char *NAME_RELEASE_ASSET = "JKSV-Peer.nro";
+} // namespace
+
 // Defined at bottom.
 static std::string get_git_json(curl::Handle &handle);
+static json_object *find_release_asset(json_object *assets);
 static bool get_date_as_ints(std::string_view dateString, int &month, int &day, int &year);
 
 void tasks::update::check_for_update(sys::threadpool::JobData jobData)
@@ -37,7 +47,7 @@ void tasks::update::check_for_update(sys::threadpool::JobData jobData)
 
     int month{}, day{}, year{};
     const char *dateString = json_object_get_string(tagName);
-    get_date_as_ints(dateString, month, day, year);
+    if (!get_date_as_ints(dateString, month, day, year)) { return; }
 
     const bool greaterYear     = year > builddate::YEAR;
     const bool greaterMonth    = year == builddate::YEAR && month > builddate::MONTH;
@@ -58,17 +68,17 @@ void tasks::update::download_update(sys::threadpool::JobData jobData)
     if (!parser) { TASK_FINISH_RETURN(task); }
 
     const char *downloadingFormat = strings::get_by_name(strings::names::IO_STATUSES, 4);
-    std::string status            = stringutil::get_formatted_string(downloadingFormat, "JKSV.nro");
+    std::string status            = stringutil::get_formatted_string(downloadingFormat, NAME_RELEASE_ASSET);
     task->set_status(status);
 
     json_object *assets = json::get_object(parser, "assets");
     if (!assets) { TASK_FINISH_RETURN(task); }
 
-    json_object *assetZero = json_object_array_get_idx(assets, 0);
-    if (!assetZero) { TASK_FINISH_RETURN(task); }
+    json_object *asset = find_release_asset(assets);
+    if (!asset) { TASK_FINISH_RETURN(task); }
 
-    json_object *downloadUrl  = json_object_object_get(assetZero, "browser_download_url");
-    json_object *downloadSize = json_object_object_get(assetZero, "size");
+    json_object *downloadUrl  = json_object_object_get(asset, "browser_download_url");
+    json_object *downloadSize = json_object_object_get(asset, "size");
     if (!downloadUrl || !downloadSize) { TASK_FINISH_RETURN(task); }
 
     const char *nroUrl     = json_object_get_string(downloadUrl);
@@ -98,8 +108,6 @@ void tasks::update::download_update(sys::threadpool::JobData jobData)
 
 static std::string get_git_json(curl::Handle &handle)
 {
-    static constexpr const char *URL_GIT_API = "https://api.github.com/repos/J-D-K/JKSV/releases/latest";
-
     std::string response{};
     curl::prepare_get(handle);
     curl::set_option(handle, CURLOPT_URL, URL_GIT_API);
@@ -111,22 +119,36 @@ static std::string get_git_json(curl::Handle &handle)
     return response;
 }
 
+static json_object *find_release_asset(json_object *assets)
+{
+    // Match by name instead of taking index 0, so an extra asset can never be written over the NRO.
+    const size_t assetCount = json_object_array_length(assets);
+    for (size_t i = 0; i < assetCount; i++)
+    {
+        json_object *asset = json_object_array_get_idx(assets, i);
+        json_object *name  = asset ? json_object_object_get(asset, "name") : nullptr;
+        if (name && std::string_view{json_object_get_string(name)} == NAME_RELEASE_ASSET) { return asset; }
+    }
+    return nullptr;
+}
+
+// JKSV Peer release tags are DD/MM/YYYY (e.g. 21/12/2026). Upstream uses MM/DD/YYYY.
 static bool get_date_as_ints(std::string_view dateString, int &month, int &day, int &year)
 {
-    size_t monthSlash = dateString.find_first_of('/');
-    if (monthSlash == dateString.npos) { return false; }
-
-    const std::string monthString{dateString.substr(0, monthSlash)};
-
-    size_t daySlash = dateString.find_first_of('/', ++monthSlash);
+    size_t daySlash = dateString.find_first_of('/');
     if (daySlash == dateString.npos) { return false; }
 
-    const std::string dayString{dateString.substr(monthSlash, daySlash - monthSlash)};
-    const std::string yearString{dateString.substr(++daySlash, dateString.npos)};
+    const std::string dayString{dateString.substr(0, daySlash)};
 
-    month = std::strtol(monthString.c_str(), nullptr, 10);
+    size_t monthSlash = dateString.find_first_of('/', ++daySlash);
+    if (monthSlash == dateString.npos) { return false; }
+
+    const std::string monthString{dateString.substr(daySlash, monthSlash - daySlash)};
+    const std::string yearString{dateString.substr(++monthSlash, dateString.npos)};
+
     day   = std::strtol(dayString.c_str(), nullptr, 10);
+    month = std::strtol(monthString.c_str(), nullptr, 10);
     year  = std::strtol(yearString.c_str(), nullptr, 10);
 
-    return true;
+    return day >= 1 && day <= 31 && month >= 1 && month <= 12 && year > 0;
 }
