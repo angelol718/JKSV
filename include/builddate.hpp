@@ -5,6 +5,6 @@
 namespace builddate
 {
     inline constexpr int MONTH = 12;
-    inline constexpr int DAY   = 21;
+    inline constexpr int DAY   = 22;
     inline constexpr int YEAR  = 2026;
 }

@@ -177,6 +177,16 @@ Test with two consoles on the same LAN, both running the same build. Record the 
 
 The transfer uses TCP port `55555` and UDP discovery port `55556`. Both consoles must be on the same subnet, and the access point must allow client-to-client traffic.
 
+### Publishing a release
+
+Consoles check the latest GitHub release when the app starts and offer to install it. For that to work:
+
+1. Set the release date in `include/builddate.hpp` and in `APP_VERSION` in the `Makefile`, then build from a clean tree.
+2. Tag the release with the same date as `DD/MM/YYYY`, for example `22/12/2026`. Only dates are compared, so a second release on the same day is not detected.
+3. Attach the build with the exact name `JKSV-Peer.nro`.
+
+The app downloads to `JKSV-Peer.nro.new`, checks its size, the SHA-256 published by GitHub, and the NRO header, and only then replaces the installed file. If power is lost during the replacement, the previous version is left as `JKSV-Peer.nro.old`.
+
 ## 7. Troubleshooting
 
 - **`Please set DEVKITPRO in your environment`** - `DEVKITPRO` is not exported; see step 2.

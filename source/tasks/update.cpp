@@ -12,8 +12,12 @@
 #include "remote/remote.hpp"
 #include "strings/strings.hpp"
 #include "stringutil.hpp"
+#include "ui/PopMessageManager.hpp"
 
+#include <array>
+#include <string>
 #include <string_view>
+#include <switch.h>
 
 namespace
 {
@@ -22,12 +26,30 @@ namespace
 
     /// @brief Name of the release asset to download.
     constexpr const char *NAME_RELEASE_ASSET = "JKSV-Peer.nro";
+
+    /// @brief Everything the download callback needs. The file is hashed while it's written.
+    struct UpdateDownload
+    {
+        fslib::File *file{};
+        sys::ProgressTask *task{};
+        Sha256Context hash{};
+        uint64_t written{};
+    };
 } // namespace
 
 // Defined at bottom.
 static std::string get_git_json(curl::Handle &handle);
 static json_object *find_release_asset(json_object *assets);
 static bool get_date_as_ints(std::string_view dateString, int &month, int &day, int &year);
+static size_t write_update(const char *buffer, size_t size, size_t count, UpdateDownload *download);
+static bool download_nro(curl::Handle &handle,
+                         const char *url,
+                         uint64_t expectedSize,
+                         const char *expectedDigest,
+                         const fslib::Path &dest,
+                         sys::ProgressTask *task);
+static bool is_nro(const fslib::Path &path);
+static bool replace_nro(const fslib::Path &newNro, const fslib::Path &location);
 
 void tasks::update::check_for_update(sys::threadpool::JobData jobData)
 {
@@ -85,25 +107,138 @@ void tasks::update::download_update(sys::threadpool::JobData jobData)
     const uint64_t nroSize = json_object_get_uint64(downloadSize);
     task->reset(static_cast<double>(nroSize));
 
+    const auto fail = [&](const char *reason)
+    {
+        logger::log("Update failed: %s. The installed version was not changed.", reason);
+        const char *popFailed = strings::get_by_name(strings::names::BACKUPMENU_POPS, 9);
+        ui::PopMessageManager::push_message(ui::PopMessageManager::DEFAULT_TICKS, popFailed, ui::PopKind::Error);
+        task->complete();
+    };
+
     // To do: Figure out how to get the argument from main here.
-    error::libnx(romfsExit());              // This is needed so I can overwrite the NRO.
     const char *location = cmdargs::get(0); // This is the location from the command line args.
-    fslib::File jksv{location, FsOpenMode_Create | FsOpenMode_Write, static_cast<int64_t>(nroSize)};
-    if (error::fslib(jksv.is_open())) { TASK_FINISH_RETURN(task); }
+    if (error::is_null(location)) { return fail("unknown NRO location"); }
 
-    auto download = curl::create_download_struct(jksv, task, nroSize);
-    curl::set_option(downloadCurl, CURLOPT_URL, nroUrl);
-    curl::set_option(downloadCurl, CURLOPT_WRITEFUNCTION, curl::download_file_threaded);
-    curl::set_option(downloadCurl, CURLOPT_WRITEDATA, download.get());
-    curl::set_option(downloadCurl, CURLOPT_FOLLOWLOCATION, 1L);
+    // The installed NRO is only touched once the new one is complete and verified. The extension keeps hbmenu from listing it.
+    const fslib::Path nroPath{location};
+    const fslib::Path newPath{nroPath + ".new"};
+    const char *digest = json_object_get_string(json_object_object_get(asset, "digest"));
 
-    sys::threadpool::push_job(curl::download_write_thread_function, download);
-    if (!curl::perform(downloadCurl)) { TASK_FINISH_RETURN(task); }
-    download->writeComplete.acquire();
+    const bool downloaded = download_nro(downloadCurl, nroUrl, nroSize, digest, newPath, task);
+    if (!downloaded || !is_nro(newPath))
+    {
+        if (fslib::file_exists(newPath)) { error::fslib(fslib::delete_file(newPath)); }
+        return fail("the download is incomplete or damaged");
+    }
 
+    if (!replace_nro(newPath, nroPath)) { return fail("could not replace the NRO"); }
+
+    logger::log("Update installed: %s", location);
     task->complete();
 
     JKSV::request_quit();
+}
+
+static size_t write_update(const char *buffer, size_t size, size_t count, UpdateDownload *download)
+{
+    const size_t dataSize = size * count;
+
+    // Returning anything else than dataSize makes curl abort the transfer.
+    if (download->file->write(buffer, dataSize) != static_cast<ssize_t>(dataSize)) { return 0; }
+
+    sha256ContextUpdate(&download->hash, buffer, dataSize);
+    download->written += dataSize;
+    download->task->update_current(static_cast<double>(download->written));
+
+    return dataSize;
+}
+
+static bool download_nro(curl::Handle &handle,
+                         const char *url,
+                         uint64_t expectedSize,
+                         const char *expectedDigest,
+                         const fslib::Path &dest,
+                         sys::ProgressTask *task)
+{
+    // Abort if less than 1 byte/s arrives for this long, instead of waiting forever on a dead connection.
+    static constexpr long STALL_SECONDS = 30;
+
+    fslib::File file{dest, FsOpenMode_Create | FsOpenMode_Write, static_cast<int64_t>(expectedSize)};
+    if (error::fslib(file.is_open())) { return false; }
+
+    UpdateDownload download{.file = &file, .task = task};
+    sha256ContextCreate(&download.hash);
+
+    curl::prepare_get(handle);
+    curl::set_option(handle, CURLOPT_URL, url);
+    curl::set_option(handle, CURLOPT_WRITEFUNCTION, write_update);
+    curl::set_option(handle, CURLOPT_WRITEDATA, &download);
+    curl::set_option(handle, CURLOPT_FOLLOWLOCATION, 1L);
+    curl::set_option(handle, CURLOPT_FAILONERROR, 1L);
+    curl::set_option(handle, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl::set_option(handle, CURLOPT_LOW_SPEED_TIME, STALL_SECONDS);
+
+    const bool performed = curl::perform(handle);
+    const bool flushed   = file.flush();
+    if (!performed || !flushed || download.written != expectedSize)
+    {
+        logger::log("Update download: got %llu of %llu bytes",
+                    static_cast<unsigned long long>(download.written),
+                    static_cast<unsigned long long>(expectedSize));
+        return false;
+    }
+
+    // GitHub lists the asset's hash as "sha256:<hex>". Older releases might not have one.
+    static constexpr std::string_view DIGEST_PREFIX = "sha256:";
+    const std::string_view digest{expectedDigest ? expectedDigest : ""};
+    if (digest.substr(0, DIGEST_PREFIX.length()) != DIGEST_PREFIX) { return true; }
+
+    std::array<uint8_t, SHA256_HASH_SIZE> hash{};
+    sha256ContextGetHash(&download.hash, hash.data());
+
+    std::string hashString{};
+    for (const uint8_t byte : hash) { hashString += stringutil::get_formatted_string("%02x", byte); }
+
+    const bool hashMatches = digest.substr(DIGEST_PREFIX.length()) == hashString;
+    if (!hashMatches) { logger::log("Update download: SHA-256 mismatch"); }
+    return hashMatches;
+}
+
+static bool is_nro(const fslib::Path &path)
+{
+    static constexpr int64_t OFFSET_MAGIC        = 0x10;
+    static constexpr std::string_view NRO_MAGIC = "NRO0";
+
+    std::array<char, 4> magic{};
+    fslib::File nro{path, FsOpenMode_Read};
+    if (error::fslib(nro.is_open())) { return false; }
+
+    nro.seek(OFFSET_MAGIC, nro.BEGINNING);
+    const bool magicRead = nro.read(magic.data(), magic.size()) == static_cast<ssize_t>(magic.size());
+    return magicRead && std::string_view{magic.data(), magic.size()} == NRO_MAGIC;
+}
+
+static bool replace_nro(const fslib::Path &newNro, const fslib::Path &location)
+{
+    // The old NRO is kept until the new one is in place, so there's always a complete copy on the SD card.
+    const fslib::Path oldNro{location + ".old"};
+    if (fslib::file_exists(oldNro) && error::fslib(fslib::delete_file(oldNro))) { return false; }
+
+    // RomFS keeps the running NRO open, which would block renaming it.
+    error::libnx(romfsExit());
+
+    const bool backedUp = !error::fslib(fslib::rename_file(location, oldNro));
+    const bool replaced = backedUp && !error::fslib(fslib::rename_file(newNro, location));
+    if (!replaced)
+    {
+        if (backedUp) { error::fslib(fslib::rename_file(oldNro, location)); }
+        error::fslib(fslib::delete_file(newNro));
+        error::libnx(romfsInit());
+        return false;
+    }
+
+    error::fslib(fslib::delete_file(oldNro));
+    return true;
 }
 
 static std::string get_git_json(curl::Handle &handle)
