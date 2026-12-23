@@ -104,13 +104,14 @@ A translation may reorder placeholders only if the language requires it, but the
 | 55 | %d marked | `%d` |
 | 56 | Sent %d backup(s) | `%d` |
 | 57 | Enter host IP address | - |
+| 58 | No answer. Check the IP or try a network without a repeater, like a phone hotspot. | - |
 
 ## 4. Adding a string
 
 1. Append the new entry to `Assets/Text/ENUS.json` with the next index:
 
    ```json
-   "58: Example text"
+   "59: Example text"
    ```
 
 2. Append the same index to every other file in `Assets/Text/`:
@@ -165,7 +166,7 @@ A translation may reorder placeholders only if the language requires it, but the
 
 ## 5. Translation notes
 
-- `ES.json` and `ES419.json` contain user-edited wording for indices 0-43. Do not reword those entries. Index 57 is appended separately.
+- `ES.json` and `ES419.json` contain user-edited wording for indices 0-43. Do not reword those entries. Indices 57 and 58 are appended separately.
 - `ENGB.json` should match `ENUS.json` for the peer table.
 - Keep the peer terminology consistent with the rest of the language file. For example, use the same word for "backup", "save", and "user" that the file already uses.
 - Do not add trailing spaces or non-breaking spaces. Use a normal ASCII space.

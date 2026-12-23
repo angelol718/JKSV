@@ -367,6 +367,7 @@
         "54: A: Applica  Y: Contrassegna  B: Indietro",
         "55: %d contrassegnati",
         "56: %d backup inviati",
-        "57: Inserisci l'indirizzo IP dell'host"
+        "57: Inserisci l'indirizzo IP dell'host",
+        "58: Nessuna risposta. Controlla l'IP o prova una rete senza ripetitore, come un hotspot mobile."
     ]
 }

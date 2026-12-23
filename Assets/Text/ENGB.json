@@ -366,6 +366,7 @@
         "54: A: Apply  Y: Mark  B: Back",
         "55: %d marked",
         "56: Sent %d backup(s)",
-        "57: Enter host IP address"
+        "57: Enter host IP address",
+        "58: No answer. Check the IP or try a network without a repeater, like a phone hotspot."
     ]
 }

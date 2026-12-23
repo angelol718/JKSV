@@ -50,6 +50,9 @@ namespace fs
             /// @brief Returns the compressed size of the currently open file.
             uint64_t get_compressed_size() const noexcept;
 
+            /// @brief Returns the number of entries listed in the ZIP's central directory. 0 if it can't be read.
+            uint64_t get_entry_count() const noexcept;
+
             /// @brief Returns the uncompressed size of the the currently open file.
             uint64_t get_uncompressed_size() const noexcept;
 

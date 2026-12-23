@@ -367,6 +367,7 @@
         "54: A: Anwenden  Y: Markieren  B: Zurück",
         "55: %d markiert",
         "56: %d Backup(s) gesendet",
-        "57: Host-IP-Adresse eingeben"
+        "57: Host-IP-Adresse eingeben",
+        "58: Keine Antwort. IP prüfen oder ein Netz ohne Repeater nutzen, z. B. einen Handy-Hotspot."
     ]
 }

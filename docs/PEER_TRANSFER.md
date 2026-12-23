@@ -56,7 +56,7 @@ The sender processes marked backups in the order they appear in the list. It ann
 
 ### 4.3 Host wait and cancellation
 
-- The host waits up to 30 seconds for a peer and checks for cancellation every 100 ms.
+- The host waits up to 5 minutes for a peer and checks for cancellation every 100 ms.
 - Press **B** during a transfer to request cancellation.
 - Press **+** to cancel and exit the application. The worker is joined before the process exits.
 - If the connection is lost, the sender reports **Connection lost** and returns to the menu.
@@ -67,9 +67,9 @@ The sender processes marked backups in the order they appear in the list. It ann
 ### 5.1 Discovery
 
 1. Select **Receive**.
-2. JKSV Peer scans for broadcast beacons for up to 3 seconds.
+2. JKSV Peer scans for a host for up to 8 seconds and stops as soon as it finds one.
 3. If a host is found, it connects to the first advertised peer.
-4. If no host is found, it asks for an IPv4 address. The last manually entered address is pre-filled.
+4. If no host is found, it asks for an IPv4 address. The last address used is pre-filled if it belongs to the current network. Otherwise the start of this console's network is.
 
 The manual fallback is useful when the access point blocks broadcast traffic but still allows direct connections.
 
@@ -124,6 +124,17 @@ If no received backup meets the conditions, JKSV Peer reports that the files wer
 
 If any selected backup would overwrite an existing save for the chosen user, JKSV Peer asks for confirmation and reports how many selected backups would overwrite. The batch task applies the files in order and reports how many succeeded and how many failed.
 
+Each backup is applied in this order:
+
+1. The backup is checked: valid metadata, at least one save file, and, for a ZIP, a correct CRC for every entry. A backup that fails is rejected before the current save is touched.
+2. The save is created if the user has none.
+3. If the current save has data, it is backed up to `<title name>/AUTO - <user> - <date>.zip` and the ZIP is read back to verify it. If this fails, the import stops and the current save is left untouched. The **auto backup on restore** setting (on by default) turns this step off.
+4. The save is extended if it is smaller than the one in the backup.
+5. The current save is cleared, so its files do not mix with the imported ones.
+6. The files are written. The backup counts as applied only if every write and commit succeeded.
+
+If writing fails after step 5, the save on the console is incomplete and the backup is reported as failed. Apply it again, or restore the `AUTO` backup to return to the previous save. **Save Import** follows the same steps.
+
 The received files are kept after apply, so the user can restore or re-apply them later.
 
 ## 7. Folder layout and naming
@@ -159,6 +170,14 @@ The fork does not use `PeerTransport`, `PeerRequirePairing`, `PeerPort`, or `Pee
 
 The existing `JKSV.log` remains the only runtime log. The old peer-specific debug log (`peer_debug.txt`) was removed.
 
+### 8.1 Transfer log
+
+Every transfer is recorded in `sdmc:/config/JKSV/JKSV.log` on both consoles. Lines start with `[peer XXXXXXXX]`. The ID comes from the pairing nonces, so it is the same on both consoles and matches their logs even if a clock is wrong. Lines written before pairing show `[peer --------]`, and socket errors show only `[peer]`.
+
+The log records the build and local IP, discovery results, the connection, both pairing confirmations, the path, size, and duration of each file, the stage where a transfer ended, and the result of each import. Imports started from **Save Import** use `[import]`.
+
+The log contains local IP addresses, user nicknames, and backup names. Check it before posting it publicly. JKSV clears it when it reaches 64 KiB.
+
 ## 9. Cancellation and errors
 
 | Situation | Behavior |
@@ -167,7 +186,7 @@ The existing `JKSV.log` remains the only runtime log. The old peer-specific debu
 | **B** during receive | The receive loop stops, deletes the active `.part` file, closes the connection, and reports **Transfer cancelled**. |
 | **+** while waiting or transferring | The cancel flag is set, the worker is joined, and the application exits. |
 | Peer disconnects | The other side reports **Connection lost** or **Receive incomplete** and returns to the menu. |
-| Pairing timeout | The pairing confirmation waits up to 60 seconds. If it expires, the transfer reports **Pairing cancelled**. |
+| Pairing timeout | Each console waits up to 60 seconds for its own user, then up to 60 more for the other console. The first reports **Pairing cancelled**, the second **Pairing failed**. |
 | No peers found | The receiver offers the manual IP prompt. |
 | Invalid backup metadata | The file is kept, but it is not offered for automatic apply. |
 | Title not installed | The file is kept, but it is not offered for automatic apply. |
@@ -175,6 +194,9 @@ The existing `JKSV.log` remains the only runtime log. The old peer-specific debu
 
 ## 10. Troubleshooting
 
+Start with the `[peer]` lines in `JKSV.log` on both consoles (section 8.1).
+
+- **"No answer" when connecting.** Nothing replied at that IP. Check the address and that the other console is still on the Send screen. If both are right, the network is blocking traffic between its devices, and discovery can't work either. This happens with some repeaters, guest networks, routers with client isolation, and phone hotspots. Use another network.
 - **The consoles cannot find each other.** Confirm they are on the same subnet, the access point allows client-to-client traffic, and UDP port `55556` is not blocked. Use the manual IP path as a fallback.
 - **The manual connection fails.** Confirm the host is on the Send screen, the IP address is correct, and TCP port `55555` is reachable.
 - **The pairing code differs.** Cancel on both consoles and start again. A stale session or a wrong host produces different nonces.

@@ -22,6 +22,9 @@ struct ReceivedBackup
     /// @brief Game folder name the backup was received into.
     std::string folderName{};
 
+    /// @brief Log prefix of the transfer that received the backup.
+    std::string logTag{};
+
     /// @brief Whether valid metadata was read from the file.
     bool metadataValid{};
 };

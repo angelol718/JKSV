@@ -367,6 +367,7 @@
         "54: A: Aplicar  Y: Marcar  B: Atrás",
         "55: %d marcados",
         "56: %d respaldo(s) enviado(s)",
-        "57: Introduce la dirección IP del host"
+        "57: Introduce la dirección IP del host",
+        "58: Sin respuesta. Revisa la IP o prueba otra red sin repetidor, como la de un celular."
     ]
 }

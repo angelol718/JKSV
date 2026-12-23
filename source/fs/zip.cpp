@@ -102,12 +102,14 @@ static void unzip_read_thread_function(sys::threadpool::JobData jobData)
     }
 }
 
-void fs::copy_directory_to_zip(const fslib::Path &source, fs::MiniZip &dest, sys::ProgressTask *task)
+bool fs::copy_directory_to_zip(const fslib::Path &source, fs::MiniZip &dest, sys::ProgressTask *task)
 {
     const char *ioStatus = strings::get_by_name(strings::names::IO_STATUSES, 1);
 
     fslib::Directory sourceDir{source};
-    if (error::fslib(sourceDir.is_open())) { return; }
+    if (error::fslib(sourceDir.is_open())) { return false; }
+
+    bool success = true;
 
     for (const fslib::DirectoryEntry &entry : sourceDir)
     {
@@ -115,14 +117,19 @@ void fs::copy_directory_to_zip(const fslib::Path &source, fs::MiniZip &dest, sys
         if (entry.is_directory())
         {
             dest.add_directory(fullSource.string());
-            fs::copy_directory_to_zip(fullSource, dest, task);
+            if (!fs::copy_directory_to_zip(fullSource, dest, task)) { success = false; }
         }
         else
         {
             fslib::File sourceFile{fullSource, FsOpenMode_Read};
             const std::string sourceString = fullSource.string();
             const bool newZipFile          = dest.open_new_file(sourceString);
-            if (error::fslib(sourceFile.is_open()) || !newZipFile) { continue; }
+            if (error::fslib(sourceFile.is_open()) || !newZipFile)
+            {
+                logger::log("fs::copy_directory_to_zip: could not add %s", sourceString.c_str());
+                success = false;
+                continue;
+            }
 
             const int64_t fileSize = sourceFile.get_size();
             auto sharedData        = std::make_shared<ZipReadStruct>();
@@ -136,32 +143,51 @@ void fs::copy_directory_to_zip(const fslib::Path &source, fs::MiniZip &dest, sys
                 task->reset(static_cast<double>(fileSize));
             }
 
-            sys::threadpool::push_job(zip_read_thread_function, sharedData);
+            // An empty file never waits for the reader, which could then outlive sourceFile.
+            if (fileSize > 0) { sys::threadpool::push_job(zip_read_thread_function, sharedData); }
+            bool writeFailed{};
             for (int64_t i = 0; i < fileSize;)
             {
                 BufferQueue::QueuePair queuePair{};
                 while (!bufferQueue.get_front(queuePair)) { BufferQueue::default_delay(); }
 
                 auto &[buffer, bufferSize] = queuePair;
-                if (bufferSize == 0) { break; } // Reader hit an error.
-                dest.write(buffer.get(), bufferSize);
+                if (bufferSize == 0) // Reader hit an error.
+                {
+                    success = false;
+                    break;
+                }
+
+                // After a failed write, keep draining the queue so the reader can finish before sourceFile is closed.
+                if (!writeFailed && !dest.write(buffer.get(), bufferSize))
+                {
+                    logger::log("fs::copy_directory_to_zip: write failed on %s at offset %lld of %lld",
+                                sourceString.c_str(),
+                                static_cast<long long>(i),
+                                static_cast<long long>(fileSize));
+                    writeFailed = true;
+                    success     = false;
+                }
 
                 i += bufferSize;
 
                 if (task) { task->update_current(static_cast<double>(i)); }
             }
-            dest.close_current_file();
+            if (!dest.close_current_file()) { success = false; }
         }
     }
+
+    return success;
 }
 
-void fs::copy_zip_to_directory(fs::MiniUnzip &unzip, const fslib::Path &dest, int64_t journalSize, sys::ProgressTask *task)
+bool fs::copy_zip_to_directory(fs::MiniUnzip &unzip, const fslib::Path &dest, int64_t journalSize, sys::ProgressTask *task)
 {
-    if (!unzip.reset()) { return; }
+    if (!unzip.reset()) { return false; }
     const int popTicks          = ui::PopMessageManager::DEFAULT_TICKS;
     const char *popCommitFailed = strings::get_by_name(strings::names::IO_POPS, 0);
     const char *statusTemplate  = strings::get_by_name(strings::names::IO_STATUSES, 2);
     const bool needCommits      = journalSize > 0;
+    bool success                = true;
 
     do {
         if (unzip.get_filename() == fs::NAME_SAVE_META) { continue; }
@@ -169,13 +195,17 @@ void fs::copy_zip_to_directory(fs::MiniUnzip &unzip, const fslib::Path &dest, in
         {
             // Just do this and continue.
             const fslib::Path dirPath{dest / unzip.get_filename()};
-            error::fslib(fslib::create_directories_recursively(dirPath));
+            if (error::fslib(fslib::create_directories_recursively(dirPath))) { success = false; }
             continue;
         }
 
         fslib::Path fullDest{dest / unzip.get_filename()};
         const size_t lastDir = fullDest.find_last_of('/');
-        if (lastDir == fullDest.NOT_FOUND) { continue; }
+        if (lastDir == fullDest.NOT_FOUND)
+        {
+            success = false;
+            continue;
+        }
 
         if (lastDir > 0)
         {
@@ -184,12 +214,23 @@ void fs::copy_zip_to_directory(fs::MiniUnzip &unzip, const fslib::Path &dest, in
             const bool exists      = isValid && fslib::directory_exists(dirPath);
             const bool createError = isValid && !exists && error::fslib(fslib::create_directories_recursively(dirPath));
             bool commitError       = !createError && error::fslib(fslib::commit_data_to_file_system(dirPath.get_device_name()));
-            if (isValid && !exists && (createError || commitError)) { continue; }
+            if (isValid && !exists && (createError || commitError))
+            {
+                success = false;
+                continue;
+            }
         }
 
         const int64_t fileSize = unzip.get_uncompressed_size();
         fslib::File destFile{fullDest, FsOpenMode_Create | FsOpenMode_Write, fileSize};
-        if (error::fslib(destFile.is_open())) { continue; }
+        if (error::fslib(destFile.is_open()))
+        {
+            logger::log("fs::copy_zip_to_directory: could not create %s (%lld bytes)",
+                        fullDest.string().c_str(),
+                        static_cast<long long>(fileSize));
+            success = false;
+            continue;
+        }
 
         if (task)
         {
@@ -203,27 +244,54 @@ void fs::copy_zip_to_directory(fs::MiniUnzip &unzip, const fslib::Path &dest, in
         auto &bufferQueue = sharedData->bufferQueue;
 
         int64_t journalCount{};
-        sys::threadpool::push_job(unzip_read_thread_function, sharedData);
+        bool writeFailed{};
+        // An empty file never waits for the reader, which would then read from the next entry instead.
+        if (fileSize > 0) { sys::threadpool::push_job(unzip_read_thread_function, sharedData); }
         for (int64_t i = 0; i < fileSize;)
         {
             BufferQueue::QueuePair queuePair{};
             while (!bufferQueue.get_front(queuePair)) { BufferQueue::default_delay(); }
 
             auto &[buffer, bufferSize] = queuePair;
-            if (bufferSize == 0) { break; } // Reader hit an error.
+            if (bufferSize == 0) // Reader hit an error.
+            {
+                success = false;
+                break;
+            }
+
+            // After a failed write, keep draining the queue. The reader still owns the ZIP and would block on a full queue.
+            if (writeFailed)
+            {
+                i += bufferSize;
+                continue;
+            }
+
             const bool commitNeeded    = needCommits && journalCount + static_cast<int64_t>(bufferSize) >= journalSize;
             if (commitNeeded)
             {
                 destFile.close();
                 const bool commitError = error::fslib(fslib::commit_data_to_file_system(dest.get_device_name()));
-                if (commitError) { ui::PopMessageManager::push_message(popTicks, popCommitFailed); } // To do: How to recover?
+                if (commitError) // To do: How to recover?
+                {
+                    ui::PopMessageManager::push_message(popTicks, popCommitFailed);
+                    success = false;
+                }
 
                 destFile.open(fullDest, FsOpenMode_Write);
                 destFile.seek(i, destFile.BEGINNING);
                 journalCount = 0;
             }
 
-            destFile.write(buffer.get(), bufferSize);
+            if (destFile.write(buffer.get(), bufferSize) != static_cast<ssize_t>(bufferSize))
+            {
+                logger::log("fs::copy_zip_to_directory: write failed on %s at offset %lld of %lld (%s)",
+                            fullDest.string().c_str(),
+                            static_cast<long long>(i),
+                            static_cast<long long>(fileSize),
+                            fslib::error::get_string());
+                writeFailed = true;
+                success     = false;
+            }
 
             i += bufferSize;
             journalCount += bufferSize;
@@ -233,8 +301,40 @@ void fs::copy_zip_to_directory(fs::MiniUnzip &unzip, const fslib::Path &dest, in
         destFile.close();
 
         const bool commitError = needCommits && error::fslib(fslib::commit_data_to_file_system(dest.get_device_name()));
-        if (commitError) { ui::PopMessageManager::push_message(popTicks, popCommitFailed); }
+        if (commitError)
+        {
+            ui::PopMessageManager::push_message(popTicks, popCommitFailed);
+            success = false;
+        }
     } while (unzip.next_file());
+
+    return success;
+}
+
+bool fs::zip_is_intact(fs::MiniUnzip &unzip)
+{
+    if (!unzip.reset()) { return false; }
+
+    const uint64_t entryCount = unzip.get_entry_count();
+    auto buffer               = std::make_unique<sys::Byte[]>(SIZE_UNZIP_BUFFER);
+    uint64_t entriesRead{};
+
+    do {
+        ssize_t readSize{};
+        while ((readSize = unzip.read(buffer.get(), SIZE_UNZIP_BUFFER)) > 0) {}
+
+        // minizip only reports a CRC mismatch when the entry is closed.
+        const bool closed = unzip.close_current_file();
+        if (readSize < 0 || !closed)
+        {
+            logger::log("fs::zip_is_intact: %s is damaged", unzip.get_filename());
+            return false;
+        }
+        ++entriesRead;
+    } while (unzip.next_file());
+
+    // next_file() can't tell the end of the ZIP from an entry that failed to open.
+    return entriesRead == entryCount;
 }
 
 bool fs::zip_has_contents(const fslib::Path &zipPath)

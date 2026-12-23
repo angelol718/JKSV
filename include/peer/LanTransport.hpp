@@ -77,6 +77,10 @@ public:
     /// @return True on success.
     bool connect(const PeerInfo &peer, const std::atomic<bool> *cancel);
 
+    /// @brief Returns whether the last connect() failed because nothing answered at the address.
+    /// @note False if the console answered but refused, which means the network itself works.
+    bool peer_unreachable() const { return m_peerUnreachable; }
+
     /// @brief Display name advertised in the discovery beacon.
     void set_name(const std::string &name) { m_name = name; }
 
@@ -84,12 +88,18 @@ public:
     ///        @p timeout_ms. Returns true on success.
     bool accept_one(int timeout_ms = 30000);
 
+    /// @brief Waits until the connection has data to read or was closed by the peer.
+    /// @param timeout_ms Longest time to wait.
+    /// @return 1 when recv() won't block, 0 on timeout, or -1 on error.
+    int wait_readable(int timeout_ms);
+
 private:
     std::string m_name{"JKSV"};
     int m_listen_fd{-1};
     int m_conn_fd{-1};
     std::uint16_t m_port{0};
     bool m_initialized{false};
+    bool m_peerUnreachable{false};
 
     std::atomic<bool> m_broadcasting{false};
     std::thread m_broadcast_thread{};

@@ -11,14 +11,19 @@ namespace fs
 {
     /// @brief Copies source to destination.
     /// @note Task is optional.
-    void copy_directory_to_zip(const fslib::Path &source, fs::MiniZip &dest, sys::ProgressTask *Task = nullptr);
+    /// @return True only if every entry was added. Failures are logged.
+    bool copy_directory_to_zip(const fslib::Path &source, fs::MiniZip &dest, sys::ProgressTask *Task = nullptr);
 
     /// @brief Unzips source to destination.
     /// @note Task is optional.
-    void copy_zip_to_directory(fs::MiniUnzip &source,
+    /// @return True only if every entry was written and committed. Failures are logged.
+    bool copy_zip_to_directory(fs::MiniUnzip &source,
                                const fslib::Path &dest,
                                int64_t journalSize,
                                sys::ProgressTask *Task = nullptr);
+
+    /// @brief Reads every entry of the ZIP and checks its CRC without writing anything.
+    bool zip_is_intact(fs::MiniUnzip &unzip);
 
     /// @brief Returns whether or not zip has files inside besides the save meta.
     bool zip_has_contents(const fslib::Path &zipPath);

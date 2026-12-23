@@ -17,7 +17,8 @@ namespace fs
     /// @brief Same as a above. Committing data to the device passed while copying.
     /// @param device Device to commit data to.
     /// @param journalSize Size of the journal area of the save data.
-    void copy_file_commit(const fslib::Path &source,
+    /// @return True only if the whole file was written and committed.
+    bool copy_file_commit(const fslib::Path &source,
                           const fslib::Path &destination,
                           int64_t journalSize,
                           sys::ProgressTask *task = nullptr);
@@ -33,7 +34,8 @@ namespace fs
     /// @brief Same as above but committing data passed while copying.
     /// @param device Device to commit data to.
     /// @param journalSize Size of the journaling area of the save.
-    void copy_directory_commit(const fslib::Path &source,
+    /// @return True only if every file was written and committed.
+    bool copy_directory_commit(const fslib::Path &source,
                                const fslib::Path &destination,
                                int64_t journalSize,
                                sys::ProgressTask *task = nullptr);

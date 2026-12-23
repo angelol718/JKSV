@@ -74,4 +74,11 @@ const char *fs::MiniUnzip::get_filename() const noexcept { return m_filename; }
 
 uint64_t fs::MiniUnzip::get_compressed_size() const noexcept { return m_fileInfo.compressed_size; }
 
+uint64_t fs::MiniUnzip::get_entry_count() const noexcept
+{
+    unz_global_info64 globalInfo{};
+    if (!m_isOpen || unzGetGlobalInfo64(m_unz, &globalInfo) != UNZ_OK) { return 0; }
+    return globalInfo.number_entry;
+}
+
 uint64_t fs::MiniUnzip::get_uncompressed_size() const noexcept { return m_fileInfo.uncompressed_size; }

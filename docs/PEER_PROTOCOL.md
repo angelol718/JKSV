@@ -19,7 +19,13 @@ Both consoles are Nintendo Switch systems, so the protocol uses native byte orde
 
 ## 2. Discovery beacon
 
-The host broadcasts a fixed 38-byte UDP packet to `255.255.255.255:55556` every 500 ms while it is waiting for a peer.
+While it is waiting for a peer, the host sends a fixed 38-byte UDP packet to port `55556` every 500 ms. Each round goes to:
+
+- `255.255.255.255`.
+- The broadcast address of the host's subnet, from the console's IP and mask.
+- The next 32 addresses of the host's /24, one by one. This finds the receiver even when broadcast is blocked. A full sweep takes 4 seconds.
+
+The host stops sending beacons once a peer connects.
 
 | Offset | Size | Field | Notes |
 | --- | --- | --- | --- |
@@ -27,7 +33,7 @@ The host broadcasts a fixed 38-byte UDP packet to `255.255.255.255:55556` every 
 | 4 | 2 | tcp_port | TCP listener port in host byte order |
 | 6 | 32 | name | Null-terminated UTF-8 display name, zero padded |
 
-The receiver reads for up to 3 seconds with a 500 ms socket receive timeout. A packet is accepted only when it is at least 38 bytes and the magic matches `JKSV`. Peers are de-duplicated by IPv4 address.
+The receiver reads for up to 8 seconds with a 500 ms socket receive timeout and stops at the first valid beacon. A packet is accepted only when it is at least 38 bytes and the magic matches `JKSV`.
 
 If discovery finds nothing, the UI falls back to a manual IPv4 address. The manual path uses the same TCP session and pairing flow.
 
@@ -83,7 +89,7 @@ The pairing exchange happens before any `List` or `Data` message.
 
 The code is a confirmation check, not a cryptographic authentication protocol. A mismatch means the consoles did not exchange the same nonces, usually because one side connected to a different host or a stale session was reused. Cancel on both consoles and retry.
 
-The pairing wait is 60 seconds (`600` iterations of 100 ms). If it expires, the transfer reports **Pairing cancelled**.
+Each console waits up to 60 seconds (`PEER_PAIRING_WAIT_MS`) for its own user. If that expires, the transfer reports **Pairing cancelled**. After its user confirms, it waits up to another 60 seconds for the other console's `Done`, polling every 100 ms so **B** still cancels. If that expires or the other console disconnects, the transfer reports **Pairing failed**.
 
 ## 6. Batch sequence
 
@@ -135,14 +141,15 @@ If a connection closes unexpectedly, `recv` returns zero or an error, the sessio
 
 | Operation | Budget |
 | --- | --- |
-| Host waiting for a connection | 30 seconds, polled every 100 ms |
-| Discovery scan | 3 seconds |
+| Host waiting for a connection | 5 minutes, polled every 100 ms |
+| Discovery scan | Up to 8 seconds, ends at the first host |
 | Discovery socket receive | 500 ms per read |
 | TCP connect | 10 seconds, cancellable every 100 ms |
 | Established socket receive | 10 seconds per read; `Busy` frames reset it during compression |
-| Pairing confirmation | 60 seconds |
+| Local pairing confirmation | 60 seconds |
+| Other console's pairing confirmation | 60 seconds after the local one, cancellable every 100 ms |
 
-The host wait is implemented as 300 polls of `accept_one(100)`. The old code polled with `accept_one(0)` and slept separately; the current implementation honors the timeout inside `select`.
+The host wait is implemented as 3000 polls of `accept_one(100)`. The old code polled with `accept_one(0)` and slept separately; the current implementation honors the timeout inside `select`.
 
 ## 9. Endianness and portability
 
@@ -170,5 +177,6 @@ If a future port needs to run on a different architecture, convert the session h
 | Framing and payload bounds | `include/peer/Session.hpp`, `source/peer/Session.cpp` |
 | Discovery, TCP transport, timeouts | `include/peer/LanTransport.hpp`, `source/peer/LanTransport.cpp` |
 | Pairing and batch state machine | `source/appstates/PeerState.cpp` |
+| Transfer log lines and shared ID | `include/peer/TransferLog.hpp`, `source/peer/TransferLog.cpp` |
 | Post-receive apply | `source/appstates/ReceivedBackupsState.cpp` |
 | Batch import task | `source/tasks/saveimport.cpp` |

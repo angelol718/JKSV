@@ -367,6 +367,7 @@
         "54: A: Appliquer  Y: Marquer  B: Retour",
         "55: %d marqué(s)",
         "56: %d sauvegarde(s) envoyée(s)",
-        "57: Entrez l'adresse IP de l'hôte"
+        "57: Entrez l'adresse IP de l'hôte",
+        "58: Aucune réponse. Vérifiez l'IP ou essayez un réseau sans répéteur, comme un partage mobile."
     ]
 }

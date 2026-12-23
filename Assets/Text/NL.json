@@ -367,6 +367,7 @@
         "54: A: Toepassen  Y: Markeren  B: Terug",
         "55: %d gemarkeerd",
         "56: %d back-up(s) verzonden",
-        "57: Voer het IP-adres van de host in"
+        "57: Voer het IP-adres van de host in",
+        "58: Geen antwoord. Controleer het IP of probeer een netwerk zonder repeater, zoals een hotspot."
     ]
 }

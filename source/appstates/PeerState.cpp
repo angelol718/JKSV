@@ -2,6 +2,7 @@
 #include "appstates/ReceivedBackupsState.hpp"
 
 #include "StateManager.hpp"
+#include "builddate.hpp"
 #include "config/config.hpp"
 #include "config/keys.hpp"
 #include "data/data.hpp"
@@ -15,6 +16,7 @@
 #include "peer/LanTransport.hpp"
 #include "peer/Protocol.hpp"
 #include "peer/Session.hpp"
+#include "peer/TransferLog.hpp"
 #include "sdl.hpp"
 #include "strings/strings.hpp"
 #include "stringutil.hpp"
@@ -23,6 +25,7 @@
 #include "ui/PopMessageManager.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -87,6 +90,74 @@ fslib::Path unique_target_path(const fslib::Path &titleDir, const std::string &b
 
     return candidate;
 }
+
+/// @brief Returns this console's IPv4 address, or an empty string when there is no network.
+std::string get_local_ip()
+{
+    u32 ip = 0;
+    if (R_FAILED(nifmGetCurrentIpAddress(&ip))) { return {}; }
+
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF);
+    return buffer;
+}
+
+/// @brief Logs the role, build, and address of this console at the start of a transfer.
+void log_transfer_start(const peer::TransferLog &log, const char *role)
+{
+    const std::string ip = get_local_ip();
+    log.write("---- %s start: build %02d.%02d.%04d, local IP %s",
+              role,
+              builddate::MONTH,
+              builddate::DAY,
+              builddate::YEAR,
+              ip.empty() ? "unavailable" : ip.c_str());
+}
+
+/// @brief Returns the severity name written to the log.
+const char *kind_name(ui::PopKind kind)
+{
+    switch (kind)
+    {
+        case ui::PopKind::Success: return "success";
+        case ui::PopKind::Warning: return "warning";
+        case ui::PopKind::Error: return "ERROR";
+        default: return "info";
+    }
+}
+
+/// @brief Returns the milliseconds elapsed since @p start.
+long long elapsed_ms(std::chrono::steady_clock::time_point start)
+{
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+}
+
+/// @brief Waits for the other console's pairing confirmation.
+/// @return True once it confirmed. False on cancellation, timeout, or disconnect.
+/// @note The other user gets the same time to press A as this one. A plain recv() would give up after the
+///       10 second socket timeout.
+bool wait_for_peer_confirm(peer::LanTransport &transport,
+                           peer::Session &session,
+                           const std::atomic<bool> &cancel,
+                           const peer::TransferLog &log)
+{
+    const auto start = std::chrono::steady_clock::now();
+    while (!cancel.load() && elapsed_ms(start) < peer::PEER_PAIRING_WAIT_MS)
+    {
+        const int ready = transport.wait_readable(peer::PEER_PAIRING_POLL_MS);
+        if (ready < 0) { return false; }
+        if (ready == 0) { continue; }
+
+        peer::Message confirm;
+        const bool confirmed = session.recv(confirm) && confirm.type == peer::MessageType::Done;
+        log.write("other console %s after %lld ms", confirmed ? "confirmed" : "did NOT confirm", elapsed_ms(start));
+        return confirmed;
+    }
+
+    log.write("%s while waiting for the other console to confirm", cancel.load() ? "cancelled" : "timed out");
+    return false;
+}
 } // namespace
 
 PeerState::PeerState()
@@ -117,8 +188,13 @@ void PeerState::drain_events()
         events.swap(m_events);
     }
 
-    const int ticks = ui::PopMessageManager::DEFAULT_TICKS;
-    for (auto &event : events) { ui::PopMessageManager::push_message(ticks, event.text, event.kind, event.silent); }
+    for (auto &event : events)
+    {
+        // Errors explain what to do next, so they need more time to be read.
+        const bool isError = event.kind == ui::PopKind::Error;
+        const int ticks    = ui::PopMessageManager::DEFAULT_TICKS * (isError ? 2 : 1);
+        ui::PopMessageManager::push_message(ticks, event.text, event.kind, event.silent);
+    }
 }
 
 void PeerState::flush_pending_ip()
@@ -456,15 +532,12 @@ void PeerState::render()
 
     // Show this console's IP so the peer can connect manually. If the address
     // is unavailable, leave the line empty instead of showing English text.
-    char ipstr[64] = {0};
-    u32 ip         = 0;
-    if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)))
+    char ipstr[64]       = {0};
+    const std::string ip = get_local_ip();
+    if (!ip.empty())
     {
-        char ipbuf[32];
-        snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF);
         const char *fmt = strings::get_by_name(strings::names::PEER, 35);
-        if (fmt) snprintf(ipstr, sizeof(ipstr), fmt, ipbuf);
-        else snprintf(ipstr, sizeof(ipstr), "My IP: %s", ipbuf);
+        snprintf(ipstr, sizeof(ipstr), fmt ? fmt : "My IP: %s", ip.c_str());
     }
 
     std::string status;
@@ -495,11 +568,18 @@ void PeerState::do_host()
         const char *s = strings::get_by_name(strings::names::PEER, idx);
         return s ? s : fb;
     };
-    auto report = [&](ui::PopKind kind, const std::string &text)
+    // Every way out of the transfer goes through report(), so the stage tells the log where it ended.
+    peer::TransferLog log;
+    const char *stage = "start";
+    auto report       = [&](ui::PopKind kind, const std::string &text)
     {
+        log.write("%s at stage \"%s\": %s", kind_name(kind), stage, text.c_str());
         setStatus(text);
         PeerState::push_event(kind, text);
     };
+
+    log_transfer_start(log, "send");
+    log.write("%d backup(s) selected", static_cast<int>(m_send_list.size()));
 
     peer::LanTransport transport;
     transport.initialize();
@@ -513,6 +593,7 @@ void PeerState::do_host()
         return;
     }
 
+    stage = "waiting for a peer";
     report(ui::PopKind::Info, L(9, "Waiting for a peer..."));
 
     // Poll in short slices so cancellation is checked frequently, but keep the
@@ -545,6 +626,7 @@ void PeerState::do_host()
     }
 
     // ---- Pairing handshake (3.4) ----
+    stage = "handshake";
     uint8_t host_nonce[16];
     randomGet(host_nonce, sizeof(host_nonce));
 
@@ -574,6 +656,10 @@ void PeerState::do_host()
     uint8_t combined[32];
     memcpy(combined, host_nonce, 16);
     memcpy(combined + 16, msg.payload.data(), 16);
+    log.set_session(combined, sizeof(combined));
+    stage = "pairing";
+    log.write("nonces exchanged, waiting for this console's user");
+
     unsigned code = 0;
     for (int i = 0; i < 32; i++) code = (code * 31u + combined[i]) % 1000000u;
 
@@ -584,7 +670,11 @@ void PeerState::do_host()
     setStatus(codebuf);
 
     m_confirm.store(false);
-    for (int i = 0; i < 600 && !m_cancel.load() && !m_confirm.load(); i++) { svcSleepThread(100000000ULL); }
+    constexpr int kPairingPolls = peer::PEER_PAIRING_WAIT_MS / peer::PEER_PAIRING_POLL_MS;
+    for (int i = 0; i < kPairingPolls && !m_cancel.load() && !m_confirm.load(); i++)
+    {
+        svcSleepThread(peer::PEER_PAIRING_POLL_MS * 1000000LL);
+    }
 
     if (m_cancel.load() || !m_confirm.load())
     {
@@ -604,10 +694,10 @@ void PeerState::do_host()
         return;
     }
 
-    peer::Message confirm;
-    if (!session.recv(confirm) || confirm.type != peer::MessageType::Done)
+    if (!wait_for_peer_confirm(transport, session, m_cancel, log))
     {
-        report(ui::PopKind::Error, L(6, "Pairing failed (no peer confirm)"));
+        if (m_cancel.load()) { report(ui::PopKind::Warning, L(4, "Pairing cancelled")); }
+        else { report(ui::PopKind::Error, L(6, "Pairing failed (no peer confirm)")); }
         transport.disconnect();
         transport.shutdown();
         m_busy.store(false);
@@ -619,6 +709,7 @@ void PeerState::do_host()
     // ---- Sending batch (3.6) ----
     const int total = static_cast<int>(m_send_list.size());
     bool cancelled  = false;
+    stage           = "sending";
     bool failed     = false;
 
     for (int i = 0; i < total && !cancelled && !failed; i++)
@@ -631,6 +722,7 @@ void PeerState::do_host()
 
         setStatus(stringutil::get_formatted_string(L(45, "Sending %d/%d: %s"), i + 1, total, displayName.c_str()));
 
+        const auto fileStart   = std::chrono::steady_clock::now();
         fslib::Path sourcePath = config::get_working_directory() / titleName;
         if (!backupName.empty()) sourcePath = sourcePath / backupName;
 
@@ -650,6 +742,12 @@ void PeerState::do_host()
             }
             listSelected = titleName + "/" + receiveName;
         }
+        log.write("file %d/%d: %s (%s), announced as \"%s\"",
+                  i + 1,
+                  total,
+                  sourcePath.string().c_str(),
+                  needZip ? "folder, compressing" : "sent as is",
+                  listSelected.c_str());
         const std::string listPayload = listSelected + "\n" + std::to_string(i + 1) + "/" + std::to_string(total);
         if (!session.send(peer::MessageType::List, listPayload))
         {
@@ -755,6 +853,12 @@ void PeerState::do_host()
         }
         streamFile.close();
         if (needZip) fslib::delete_file(streamPath);
+        log.write("file %d/%d: sent %lld of %lld bytes in %lld ms",
+                  i + 1,
+                  total,
+                  static_cast<long long>(sent),
+                  static_cast<long long>(fileSize),
+                  elapsed_ms(fileStart));
 
         if (cancelled)
         {
@@ -793,6 +897,7 @@ void PeerState::do_host()
         return;
     }
 
+    stage = "finishing";
     // Signal the end of the batch. Only report success if the receiver can
     // also see the end marker.
     if (!session.send(peer::MessageType::End, std::to_string(total)))
@@ -821,8 +926,12 @@ void PeerState::do_join()
         const char *s = strings::get_by_name(strings::names::PEER, idx);
         return s ? s : fb;
     };
-    auto report = [&](ui::PopKind kind, const std::string &text)
+    // Every way out of the transfer goes through report(), so the stage tells the log where it ended.
+    peer::TransferLog log;
+    const char *stage = "start";
+    auto report       = [&](ui::PopKind kind, const std::string &text)
     {
+        log.write("%s at stage \"%s\": %s", kind_name(kind), stage, text.c_str());
         setStatus(text);
         PeerState::push_event(kind, text);
     };
@@ -833,14 +942,19 @@ void PeerState::do_join()
         m_pending_last_ip = ip;
     };
 
+    log_transfer_start(log, "receive");
+
     peer::LanTransport transport;
     transport.initialize();
     transport.set_name("JKSV Peer");
 
     setStatus(L(12, "Scanning for peers..."));
 
+    stage = "discovery";
     std::vector<peer::PeerInfo> peers;
     transport.discover(peers, peer::PEER_DISCOVERY_WAIT_MS, &m_cancel);
+    log.write("discovery found %d peer(s)%s", static_cast<int>(peers.size()), peers.empty() ? ", asking for the IP" : "");
+    for (const peer::PeerInfo &found : peers) { log.write("found %s:%u", found.address.c_str(), found.port); }
 
     if (m_cancel.load())
     {
@@ -854,10 +968,16 @@ void PeerState::do_join()
     {
         // Broadcast can be blocked by AP isolation or a different subnet. Fall
         // back to a manual IPv4 address and remember it for the next attempt.
+        stage = "manual IP";
         setStatus(L(13, "No peers found via broadcast"));
         char ipbuf[64]                   = {0};
         const std::string &lastIp        = config::get_peer_last_ip();
-        const std::string_view defaultIp = lastIp.empty() ? std::string_view{"192.168.1.1"} : std::string_view{lastIp};
+
+        // An address remembered from another network can't work here. Offer the start of this network's instead.
+        const std::string localIp       = get_local_ip();
+        const std::string networkPrefix = localIp.substr(0, localIp.find_last_of('.') + 1);
+        const bool lastIpUsable         = !lastIp.empty() && lastIp.compare(0, networkPrefix.size(), networkPrefix) == 0;
+        const std::string defaultIp     = lastIpUsable ? lastIp : (networkPrefix.empty() ? "192.168.1." : networkPrefix);
         bool ok = keyboard::get_input(SwkbdType_QWERTY, defaultIp, L(57, "Enter host IP address"), ipbuf, sizeof(ipbuf));
         if (!ok || ipbuf[0] == '\0')
         {
@@ -882,20 +1002,30 @@ void PeerState::do_join()
         return;
     }
 
+    stage = "connecting";
+    log.write("connecting to %s:%u", peers.front().address.c_str(), peers.front().port);
     setStatus(L(15, "Connecting to peer..."));
 
     if (!transport.connect(peers.front(), &m_cancel))
     {
         if (m_cancel.load()) { report(ui::PopKind::Warning, L(38, "Transfer cancelled")); }
+        else if (transport.peer_unreachable())
+        {
+            report(ui::PopKind::Error,
+                   L(58, "No answer. Check the IP or try a network without a repeater, like a phone hotspot."));
+            setStatus(L(16, "Connect failed")); // The full message doesn't fit in the header.
+        }
         else { report(ui::PopKind::Error, L(16, "Connect failed")); }
         transport.shutdown();
         m_busy.store(false);
         return;
     }
 
+    log.write("connected");
     queueLastIp(peers.front().address);
 
     // ---- Pairing handshake (3.4) ----
+    stage = "handshake";
     peer::Session session(transport);
     peer::Message host_msg;
     if (!session.recv(host_msg) || host_msg.type != peer::MessageType::Hello || host_msg.payload.size() < 16)
@@ -922,6 +1052,10 @@ void PeerState::do_join()
     uint8_t combined[32];
     memcpy(combined, host_msg.payload.data(), 16);
     memcpy(combined + 16, join_nonce, 16);
+    log.set_session(combined, sizeof(combined));
+    stage = "pairing";
+    log.write("nonces exchanged, waiting for this console's user");
+
     unsigned code = 0;
     for (int i = 0; i < 32; i++) code = (code * 31u + combined[i]) % 1000000u;
 
@@ -932,7 +1066,11 @@ void PeerState::do_join()
     setStatus(codebuf);
 
     m_confirm.store(false);
-    for (int i = 0; i < 600 && !m_cancel.load() && !m_confirm.load(); i++) { svcSleepThread(100000000ULL); }
+    constexpr int kPairingPolls = peer::PEER_PAIRING_WAIT_MS / peer::PEER_PAIRING_POLL_MS;
+    for (int i = 0; i < kPairingPolls && !m_cancel.load() && !m_confirm.load(); i++)
+    {
+        svcSleepThread(peer::PEER_PAIRING_POLL_MS * 1000000LL);
+    }
 
     if (m_cancel.load() || !m_confirm.load())
     {
@@ -952,10 +1090,10 @@ void PeerState::do_join()
         return;
     }
 
-    peer::Message confirm;
-    if (!session.recv(confirm) || confirm.type != peer::MessageType::Done)
+    if (!wait_for_peer_confirm(transport, session, m_cancel, log))
     {
-        report(ui::PopKind::Error, L(6, "Pairing failed (no host confirm)"));
+        if (m_cancel.load()) { report(ui::PopKind::Warning, L(4, "Pairing cancelled")); }
+        else { report(ui::PopKind::Error, L(6, "Pairing failed (no host confirm)")); }
         transport.disconnect();
         transport.shutdown();
         m_busy.store(false);
@@ -966,6 +1104,7 @@ void PeerState::do_join()
 
     // ---- Receiving batch (3.5/3.6/3.7) ----
     std::vector<peer::ReceivedBackup> received;
+    stage           = "receiving";
     bool batchDone  = false;
     bool batchError = false;
 
@@ -976,13 +1115,18 @@ void PeerState::do_join()
     int64_t receivedBytes = 0;
     int64_t expectedBytes = -1;
     bool inFlight         = false;
+    auto fileStart        = std::chrono::steady_clock::now();
 
     // Cancellation, disconnect, or a malformed batch can leave a .part file.
     // Always clean it up before returning to the menu.
     auto discardInFlight = [&]()
     {
         if (outFile.is_open()) outFile.close();
-        if (inFlight && fslib::file_exists(partPath)) { fslib::delete_file(partPath); }
+        if (inFlight)
+        {
+            log.write("discarding %s after %lld bytes", partPath.string().c_str(), static_cast<long long>(receivedBytes));
+            if (fslib::file_exists(partPath)) { fslib::delete_file(partPath); }
+        }
         inFlight      = false;
         receivedBytes = 0;
         expectedBytes = -1;
@@ -1063,9 +1207,13 @@ void PeerState::do_join()
             partPath += ".part";
             if (fslib::file_exists(partPath)) { fslib::delete_file(partPath); }
 
+            fileStart = std::chrono::steady_clock::now();
+            log.write("file %d/%d: \"%s\", saving to %s", index, count, selected.c_str(), finalPath.string().c_str());
+
             outFile = fslib::File(partPath, FsOpenMode_Create | FsOpenMode_Write);
             if (!outFile.is_open())
             {
+                log.write("could not create the file: %s", fslib::error::get_string());
                 report(ui::PopKind::Error, L(30, "Failed to create output file"));
                 batchError = true;
                 break;
@@ -1085,6 +1233,7 @@ void PeerState::do_join()
             const ssize_t written = outFile.write(inMsg.payload.data(), inMsg.payload.size());
             if (written < 0 || static_cast<size_t>(written) != inMsg.payload.size())
             {
+                log.write("write failed: %s", fslib::error::get_string());
                 report(ui::PopKind::Error, L(30, "Failed to create output file"));
                 batchError = true;
                 break;
@@ -1114,6 +1263,11 @@ void PeerState::do_join()
                 if (end && *end == '\0' && parsed >= 0) { expectedBytes = static_cast<int64_t>(parsed); }
             }
 
+            log.write("received %lld of %lld bytes in %lld ms",
+                      static_cast<long long>(receivedBytes),
+                      static_cast<long long>(expectedBytes),
+                      elapsed_ms(fileStart));
+
             if (expectedBytes < 0 || receivedBytes != expectedBytes)
             {
                 if (fslib::file_exists(partPath)) { fslib::delete_file(partPath); }
@@ -1125,6 +1279,7 @@ void PeerState::do_join()
 
             if (!fslib::rename_file(partPath, finalPath))
             {
+                log.write("rename failed: %s", fslib::error::get_string());
                 if (fslib::file_exists(partPath)) { fslib::delete_file(partPath); }
                 inFlight = false;
                 report(ui::PopKind::Error, L(30, "Failed to create output file"));
@@ -1135,6 +1290,7 @@ void PeerState::do_join()
             peer::ReceivedBackup backup;
             backup.path          = finalPath;
             backup.folderName    = currentTitle;
+            backup.logTag        = log.tag();
             backup.metadataValid = fs::read_save_meta(finalPath, backup.metadata);
             backup.applicationID = backup.metadataValid ? backup.metadata.applicationID : 0;
             received.push_back(std::move(backup));

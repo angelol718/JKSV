@@ -8,6 +8,8 @@
 #include "fslib.hpp"
 #include "logging/logger.hpp"
 
+#include <algorithm>
+
 namespace
 {
     constexpr size_t SIZE_EXTRA_DATA = sizeof(FsSaveDataExtraData);
@@ -44,8 +46,10 @@ bool fs::process_save_meta_data(const FsSaveDataInfo *saveInfo, const SaveMetaDa
     const bool extraRead = fs::read_save_extra_data(saveInfo, extraData);
     if (!extraRead) { return false; }
 
-    const bool needsExtend = extraData.data_size < meta.saveDataSize;
-    const bool extended    = needsExtend && fs::extend_save_data(saveInfo, meta.saveDataSize, meta.journalSize);
+    const bool needsExtend    = extraData.data_size < meta.saveDataSize;
+    // The journal can't shrink, so keep the larger of the two.
+    const int64_t journalSize = std::max<int64_t>(extraData.journal_size, meta.journalSize);
+    const bool extended       = needsExtend && fs::extend_save_data(saveInfo, meta.saveDataSize, journalSize);
     if (needsExtend && !extended) { return false; }
 
     return true;

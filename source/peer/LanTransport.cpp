@@ -1,11 +1,14 @@
 #include "peer/LanTransport.hpp"
 #include "peer/Protocol.hpp"
 
+#include "logging/logger.hpp"
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <switch.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -38,6 +41,18 @@ struct Beacon
     char name[32];
 };
 
+/// @brief Logs a failed socket call with its errno. The worker's next line tells which step it broke.
+void logSocketError(const char *what, int error)
+{
+    logger::log("[peer] %s failed: errno %d (%s)", what, error, std::strerror(error));
+}
+
+/// @brief Returns whether the errno of a failed connect means that nothing answered.
+bool isUnreachable(int error)
+{
+    return error == ETIMEDOUT || error == EHOSTUNREACH || error == EHOSTDOWN || error == ENETUNREACH;
+}
+
 bool sendAllFd(int fd, const void *buf, std::size_t len)
 {
     const char *p   = static_cast<const char *>(buf);
@@ -46,7 +61,11 @@ bool sendAllFd(int fd, const void *buf, std::size_t len)
     {
         ssize_t n = send(fd, p + off, len - off, kSendFlags);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
+        if (n <= 0)
+        {
+            logSocketError("send", errno);
+            return false;
+        }
         off += static_cast<std::size_t>(n);
     }
     return true;
@@ -83,7 +102,11 @@ bool LanTransport::host(std::uint16_t port)
     if (!m_initialized) return false;
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) return false;
+    if (srv < 0)
+    {
+        logSocketError("host socket", errno);
+        return false;
+    }
 
     int on = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
@@ -94,11 +117,13 @@ bool LanTransport::host(std::uint16_t port)
     sa.sin_addr.s_addr = 0; // INADDR_ANY
     if (bind(srv, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) < 0)
     {
+        logSocketError("host bind", errno);
         close(srv);
         return false;
     }
     if (listen(srv, 4) < 0)
     {
+        logSocketError("listen", errno);
         close(srv);
         return false;
     }
@@ -106,15 +131,35 @@ bool LanTransport::host(std::uint16_t port)
     m_listen_fd = srv;
     m_port      = port;
 
+    // 255.255.255.255 alone isn't enough: some networks and network stacks drop it. The subnet's own broadcast
+    // address is used too, and every address of the local /24 gets a direct beacon in case broadcast is blocked.
+    u32 localIp{}, mask{}, gateway{}, dnsA{}, dnsB{};
+    const Result ipResult     = nifmGetCurrentIpConfigInfo(&localIp, &mask, &gateway, &dnsA, &dnsB);
+    const bool hasSubnet      = R_SUCCEEDED(ipResult) && localIp != 0 && mask != 0;
+    const u32 subnetBroadcast = hasSubnet ? (localIp | ~mask) : 0; // Network byte order, like sin_addr.
+    if (hasSubnet)
+    {
+        char ipText[32] = {0}, maskText[32] = {0}, broadcastText[32] = {0};
+        inet_ntop(AF_INET, &localIp, ipText, sizeof(ipText));
+        inet_ntop(AF_INET, &mask, maskText, sizeof(maskText));
+        inet_ntop(AF_INET, &subnetBroadcast, broadcastText, sizeof(broadcastText));
+        logger::log("[peer] listening on %s:%u, mask %s, broadcast %s", ipText, port, maskText, broadcastText);
+    }
+    else { logger::log("[peer] listening on port %u, but there is no network configuration (%X)", port, ipResult); }
+
     // Broadcast a discovery beacon so peers can find us.
     m_broadcasting.store(true);
     std::string name       = m_name;
     std::uint16_t tcp_port = port;
     m_broadcast_thread     = std::thread(
-        [this, name, tcp_port]()
+        [this, name, tcp_port, hasSubnet, localIp, subnetBroadcast]()
         {
             int bsock = socket(AF_INET, SOCK_DGRAM, 0);
-            if (bsock < 0) return;
+            if (bsock < 0)
+            {
+                logSocketError("beacon socket", errno);
+                return;
+            }
             int onb = 1;
             setsockopt(bsock, SOL_SOCKET, SO_BROADCAST, &onb, sizeof(onb));
             // Bind to INADDR_ANY so the socket is properly attached.
@@ -127,17 +172,46 @@ bool LanTransport::host(std::uint16_t port)
             struct sockaddr_in dst{};
             dst.sin_family      = AF_INET;
             dst.sin_port        = __builtin_bswap16(PEER_DISCOVERY_PORT);
-            dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
 
             Beacon beacon{};
             std::memcpy(beacon.magic, kMagic, 4);
             beacon.tcp_port = tcp_port;
             std::strncpy(beacon.name, name.c_str(), sizeof(beacon.name) - 1);
 
+            const auto sendBeacon = [&](u32 address)
+            {
+                dst.sin_addr.s_addr = address;
+                return sendto(bsock, &beacon, sizeof(beacon), 0, reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst)) >= 0;
+            };
+
+            // Sent twice per second, so only the first failure of each kind is logged.
+            bool limitedFailed = false;
+            bool subnetFailed  = false;
+
+            const u32 localHost = ntohl(localIp);
+            u32 sweepHost       = 1;
             while (m_broadcasting.load())
             {
-                sendto(bsock, &beacon, sizeof(beacon), 0, reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst));
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                if (!sendBeacon(htonl(INADDR_BROADCAST)) && !limitedFailed)
+                {
+                    logSocketError("beacon to 255.255.255.255", errno);
+                    limitedFailed = true;
+                }
+                if (hasSubnet && !sendBeacon(subnetBroadcast) && !subnetFailed)
+                {
+                    logSocketError("beacon to the subnet broadcast", errno);
+                    subnetFailed = true;
+                }
+
+                // Most addresses are unused, so failures here are expected and not logged.
+                for (int i = 0; hasSubnet && i < PEER_BEACON_SWEEP_COUNT; i++)
+                {
+                    const u32 target = (localHost & 0xFFFFFF00) | sweepHost;
+                    if (target != localHost) { sendBeacon(htonl(target)); }
+                    sweepHost = sweepHost >= 254 ? 1 : sweepHost + 1;
+                }
+
+                std::this_thread::sleep_for(std::chrono::milliseconds(PEER_BEACON_INTERVAL_MS));
             }
             close(bsock);
         });
@@ -153,7 +227,11 @@ bool LanTransport::discover(std::vector<PeerInfo> &out, std::uint32_t timeout_ms
     if (!m_initialized) return false;
 
     int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s < 0) return false;
+    if (s < 0)
+    {
+        logSocketError("discovery socket", errno);
+        return false;
+    }
 
     int on = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
@@ -164,6 +242,7 @@ bool LanTransport::discover(std::vector<PeerInfo> &out, std::uint32_t timeout_ms
     bind_addr.sin_addr.s_addr = 0;
     if (bind(s, reinterpret_cast<struct sockaddr *>(&bind_addr), sizeof(bind_addr)) < 0)
     {
+        logSocketError("discovery bind", errno);
         close(s);
         return false;
     }
@@ -195,15 +274,10 @@ bool LanTransport::discover(std::vector<PeerInfo> &out, std::uint32_t timeout_ms
         inet_ntop(AF_INET, &from.sin_addr, ipbuf, sizeof(ipbuf));
         info.address = ipbuf;
         info.port    = beacon.tcp_port;
-        // de-dupe by address
-        bool dup = false;
-        for (const auto &p : out)
-            if (p.address == info.address)
-            {
-                dup = true;
-                break;
-            }
-        if (!dup) out.push_back(info);
+        out.push_back(info);
+
+        // Only the first host is ever used, so there's no reason to keep the user waiting.
+        break;
     }
 
     close(s);
@@ -214,16 +288,22 @@ bool LanTransport::connect(const PeerInfo &peer) { return connect(peer, nullptr)
 
 bool LanTransport::connect(const PeerInfo &peer, const std::atomic<bool> *cancel)
 {
+    m_peerUnreachable = false;
     if (!m_initialized) return false;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return false;
+    if (fd < 0)
+    {
+        logSocketError("connect socket", errno);
+        return false;
+    }
 
     struct sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port   = __builtin_bswap16(peer.port);
     if (inet_pton(AF_INET, peer.address.c_str(), &sa.sin_addr) != 1)
     {
+        logger::log("[peer] connect failed: \"%s\" is not an IPv4 address", peer.address.c_str());
         close(fd);
         return false;
     }
@@ -238,6 +318,8 @@ bool LanTransport::connect(const PeerInfo &peer, const std::atomic<bool> *cancel
     if (rc == 0) { connected = true; }
     else if (errno != EINPROGRESS)
     {
+        m_peerUnreachable = isUnreachable(errno);
+        logSocketError("connect", errno);
         close(fd);
         return false;
     }
@@ -274,6 +356,9 @@ bool LanTransport::connect(const PeerInfo &peer, const std::atomic<bool> *cancel
             socklen_t len = sizeof(err);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err != 0)
             {
+                if (err == 0) { err = errno; }
+                m_peerUnreachable = isUnreachable(err);
+                logSocketError("connect", err);
                 close(fd);
                 return false;
             }
@@ -284,6 +369,8 @@ bool LanTransport::connect(const PeerInfo &peer, const std::atomic<bool> *cancel
 
         if (!connected)
         {
+            m_peerUnreachable = true;
+            logger::log("[peer] connect failed: no answer after %d ms", CONNECT_TIMEOUT_MS);
             close(fd);
             return false;
         }
@@ -312,6 +399,12 @@ int LanTransport::recv(void *data, std::size_t len)
 
     ssize_t n = -1;
     do { n = ::recv(m_conn_fd, data, len, 0); } while (n < 0 && errno == EINTR);
+
+    // The callers only see that the read failed, so the reason has to be logged here.
+    if (n == 0) { logger::log("[peer] recv: connection closed by the other console"); }
+    else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { logger::log("[peer] recv: timed out"); }
+    else if (n < 0) { logSocketError("recv", errno); }
+
     return static_cast<int>(n);
 }
 
@@ -341,19 +434,52 @@ bool LanTransport::accept_one(int timeout_ms)
     tv.tv_sec  = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
     int ready  = select(m_listen_fd + 1, &rfds, nullptr, nullptr, &tv);
-    if (ready < 0) return false;
+    if (ready < 0)
+    {
+        logSocketError("accept select", errno);
+        return false;
+    }
     if (ready == 0) return false;
 
     struct sockaddr_in peer{};
     socklen_t plen = sizeof(peer);
     int cl         = accept(m_listen_fd, reinterpret_cast<struct sockaddr *>(&peer), &plen);
-    if (cl < 0) return false;
+    if (cl < 0)
+    {
+        logSocketError("accept", errno);
+        return false;
+    }
     m_conn_fd = cl;
+    m_broadcasting.store(false); // Found. No need to keep flooding the network during the transfer.
+
+    char ipbuf[32] = {0};
+    inet_ntop(AF_INET, &peer.sin_addr, ipbuf, sizeof(ipbuf));
+    logger::log("[peer] accepted connection from %s", ipbuf);
 
     struct timeval rtv{};
     rtv.tv_sec = 10;
     setsockopt(m_conn_fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     return true;
+}
+
+int LanTransport::wait_readable(int timeout_ms)
+{
+    if (m_conn_fd < 0) return -1;
+
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(m_conn_fd, &rfds);
+    struct timeval tv{};
+    tv.tv_sec       = timeout_ms / 1000;
+    tv.tv_usec      = (timeout_ms % 1000) * 1000;
+    const int ready = select(m_conn_fd + 1, &rfds, nullptr, nullptr, &tv);
+    if (ready < 0)
+    {
+        if (errno == EINTR) return 0;
+        logSocketError("pairing select", errno);
+        return -1;
+    }
+    return ready > 0 ? 1 : 0;
 }
 
 bool LanTransport::is_connected() const { return m_conn_fd >= 0; }

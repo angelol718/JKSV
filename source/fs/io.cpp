@@ -81,7 +81,8 @@ void fs::copy_file(const fslib::Path &source, const fslib::Path &destination, sy
     sharedData->source = &sourceFile;
     auto &bufferQueue  = sharedData->bufferQueue;
 
-    sys::threadpool::push_job(read_thread_function, sharedData);
+    // An empty file never waits for the reader, which could then outlive sourceFile.
+    if (sourceSize > 0) { sys::threadpool::push_job(read_thread_function, sharedData); }
     for (int64_t i = 0; i < sourceSize;)
     {
         BufferQueue::QueuePair queuePair{};
@@ -97,7 +98,7 @@ void fs::copy_file(const fslib::Path &source, const fslib::Path &destination, sy
     }
 }
 
-void fs::copy_file_commit(const fslib::Path &source,
+bool fs::copy_file_commit(const fslib::Path &source,
                           const fslib::Path &destination,
                           int64_t journalSize,
                           sys::ProgressTask *task)
@@ -108,7 +109,7 @@ void fs::copy_file_commit(const fslib::Path &source,
 
     fslib::File sourceFile{source, FsOpenMode_Read};
     fslib::File destFile{destination, FsOpenMode_Create | FsOpenMode_Write, sourceFile.get_size()};
-    if (error::fslib(sourceFile.is_open()) || error::fslib(destFile.is_open())) { return; }
+    if (error::fslib(sourceFile.is_open()) || error::fslib(destFile.is_open())) { return false; }
 
     const int64_t sourceSize = sourceFile.get_size();
     if (task)
@@ -124,27 +125,55 @@ void fs::copy_file_commit(const fslib::Path &source,
     auto &bufferQueue  = sharedData->bufferQueue;
 
     int64_t journalCount{};
-    sys::threadpool::push_job(read_thread_function, sharedData);
+    bool success = true;
+    bool writeFailed{};
+    // An empty file never waits for the reader, which could then outlive sourceFile.
+    if (sourceSize > 0) { sys::threadpool::push_job(read_thread_function, sharedData); }
     for (int64_t i = 0; i < sourceSize;)
     {
         BufferQueue::QueuePair queuePair{};
         while (!bufferQueue.get_front(queuePair)) { BufferQueue::default_delay(); }
 
         const auto &[buffer, bufferSize] = queuePair;
-        if (bufferSize == 0) { break; } // Reader hit an error.
+        if (bufferSize == 0) // Reader hit an error.
+        {
+            success = false;
+            break;
+        }
+
+        // After a failed write, keep draining the queue so the reader can finish before sourceFile is closed.
+        if (writeFailed)
+        {
+            i += bufferSize;
+            continue;
+        }
+
         const bool needsCommit           = journalCount + static_cast<int64_t>(bufferSize) >= journalSize;
         if (needsCommit)
         {
             destFile.close();
             const bool commitError = error::fslib(fslib::commit_data_to_file_system(destination.get_device_name()));
             // To do: Handle this better. Threads current have no way of communicating errors.
-            if (commitError) { ui::PopMessageManager::push_message(popTicks, popCommitFailed); }
+            if (commitError)
+            {
+                ui::PopMessageManager::push_message(popTicks, popCommitFailed);
+                success = false;
+            }
 
             destFile.open(destination, FsOpenMode_Write);
             destFile.seek(i, destFile.BEGINNING);
         }
 
-        destFile.write(buffer.get(), bufferSize);
+        if (destFile.write(buffer.get(), bufferSize) != static_cast<ssize_t>(bufferSize))
+        {
+            logger::log("fs::copy_file_commit: write failed on %s at offset %lld of %lld (%s)",
+                        destination.string().c_str(),
+                        static_cast<long long>(i),
+                        static_cast<long long>(sourceSize),
+                        fslib::error::get_string());
+            writeFailed = true;
+            success     = false;
+        }
 
         i += bufferSize;
         journalCount += bufferSize;
@@ -153,7 +182,13 @@ void fs::copy_file_commit(const fslib::Path &source,
     destFile.close();
 
     const bool commitError = error::fslib(fslib::commit_data_to_file_system(destination.get_device_name()));
-    if (commitError) { ui::PopMessageManager::push_message(popTicks, popCommitFailed); }
+    if (commitError)
+    {
+        ui::PopMessageManager::push_message(popTicks, popCommitFailed);
+        success = false;
+    }
+
+    return success;
 }
 
 void fs::copy_directory(const fslib::Path &source, const fslib::Path &destination, sys::ProgressTask *task)
@@ -180,13 +215,15 @@ void fs::copy_directory(const fslib::Path &source, const fslib::Path &destinatio
     }
 }
 
-void fs::copy_directory_commit(const fslib::Path &source,
+bool fs::copy_directory_commit(const fslib::Path &source,
                                const fslib::Path &destination,
                                int64_t journalSize,
                                sys::ProgressTask *task)
 {
     fslib::Directory sourceDir{source};
-    if (error::fslib(sourceDir.is_open())) { return; }
+    if (error::fslib(sourceDir.is_open())) { return false; }
+
+    bool success = true;
 
     for (const fslib::DirectoryEntry &entry : sourceDir)
     {
@@ -201,10 +238,16 @@ void fs::copy_directory_commit(const fslib::Path &source,
             const bool createError = !destExists && error::fslib(fslib::create_directory(fullDest));
             const bool commitError =
                 !createError && error::fslib(fslib::commit_data_to_file_system(fullDest.get_device_name()));
-            if (!destExists && (createError || commitError)) { continue; }
+            if (!destExists && (createError || commitError))
+            {
+                success = false;
+                continue;
+            }
 
-            fs::copy_directory_commit(fullSource, fullDest, journalSize, task);
+            if (!fs::copy_directory_commit(fullSource, fullDest, journalSize, task)) { success = false; }
         }
-        else { fs::copy_file_commit(fullSource, fullDest, journalSize, task); }
+        else if (!fs::copy_file_commit(fullSource, fullDest, journalSize, task)) { success = false; }
     }
+
+    return success;
 }

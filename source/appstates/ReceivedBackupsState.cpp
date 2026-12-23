@@ -5,6 +5,7 @@
 #include "fs/save_mount.hpp"
 #include "graphics/colors.hpp"
 #include "input.hpp"
+#include "logging/logger.hpp"
 #include "strings/strings.hpp"
 #include "stringutil.hpp"
 #include "ui/PopMessageManager.hpp"
@@ -65,7 +66,11 @@ void ReceivedBackupsState::update()
             if (m_userReady)
             {
                 m_userReady = false;
-                if (!m_user) { BaseState::deactivate(); }
+                if (!m_user)
+                {
+                    logger::log("%s no user selected, nothing was applied", m_received.front().logTag.c_str());
+                    BaseState::deactivate();
+                }
                 else { ReceivedBackupsState::build_list(); }
             }
             break;
@@ -79,6 +84,8 @@ void ReceivedBackupsState::update()
             {
                 const int succeeded = m_batchData->succeeded;
                 const int failed    = m_batchData->failed;
+
+                logger::log("%s apply finished: %d applied, %d failed", m_batchData->logTag.c_str(), succeeded, failed);
 
                 const std::string message =
                     stringutil::get_formatted_string(received_string(52, "Batch finished: %d applied, %d failed."),
@@ -129,6 +136,17 @@ void ReceivedBackupsState::render()
 
 void ReceivedBackupsState::start()
 {
+    for (const peer::ReceivedBackup &backup : m_received)
+    {
+        logger::log("%s received backup: %s, meta %s, title %016llX, save type %u, installed %s",
+                    backup.logTag.c_str(),
+                    backup.path.string().c_str(),
+                    backup.metadataValid ? "valid" : "INVALID",
+                    static_cast<unsigned long long>(backup.applicationID),
+                    static_cast<unsigned>(backup.metadata.saveDataType),
+                    data::is_application_installed(backup.applicationID) ? "yes" : "no");
+    }
+
     // First pass: keep account saves whose title is installed. The user is not
     // known yet, so the final compatibility check happens in build_list().
     for (int i = 0; i < static_cast<int>(m_received.size()); i++)
@@ -221,7 +239,12 @@ void ReceivedBackupsState::update_list(bool hasFocus)
 
     if (input::button_pressed(HidNpadButton_Y)) { ReceivedBackupsState::toggle_mark(m_menu->get_selected()); }
     else if (input::button_pressed(HidNpadButton_A)) { ReceivedBackupsState::apply_selected(); }
-    else if (input::button_pressed(HidNpadButton_B)) { BaseState::deactivate(); }
+    else if (input::button_pressed(HidNpadButton_B))
+    {
+        // Otherwise a backup that was received but never applied looks like a failed import.
+        logger::log("%s closed without applying the received backups", m_received.front().logTag.c_str());
+        BaseState::deactivate();
+    }
 }
 
 void ReceivedBackupsState::apply_selected()
@@ -254,6 +277,7 @@ void ReceivedBackupsState::apply_selected()
 
     m_batchData       = std::make_shared<tasks::saveimport::BatchData>();
     m_batchData->user = m_user;
+    if (!m_received.empty()) { m_batchData->logTag = m_received.front().logTag; }
     for (int menuIndex : selection) { m_batchData->paths.push_back(m_received[m_applicable[menuIndex]].path); }
 
     m_stage = Stage::Applying;

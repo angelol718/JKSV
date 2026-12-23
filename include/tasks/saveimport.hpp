@@ -3,6 +3,7 @@
 #include "sys/Task.hpp"
 
 #include <atomic>
+#include <string>
 #include <vector>
 
 namespace data
@@ -22,6 +23,9 @@ struct BatchData : sys::Task::DataStruct
 
     /// @brief Backups to import.
     std::vector<fslib::Path> paths{};
+
+    /// @brief Starts every log line of the batch. Identifies the transfer the backups came from.
+    std::string logTag{"[import]"};
 
     /// @brief Number of backups imported successfully.
     std::atomic<int> succeeded{};
