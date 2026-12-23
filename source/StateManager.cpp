@@ -70,6 +70,12 @@ void StateManager::push_state(std::shared_ptr<BaseState> newState)
     stateVector.push_back(newState);
 }
 
+void StateManager::clear() noexcept
+{
+    StateManager &instance = StateManager::get_instance();
+    instance.m_stateVector.clear();
+}
+
 StateManager &StateManager::get_instance()
 {
     static StateManager instance;

@@ -60,6 +60,8 @@ void MainMenuState::update()
         MainMenuState::confirm_update();
     }
 
+    MainMenuState::retry_update_check();
+
     m_mainMenu->update(hasFocus);
     m_controlGuide->update(hasFocus);
 
@@ -86,6 +88,8 @@ void MainMenuState::render()
 }
 
 void MainMenuState::signal_update_found() { m_updateFound.store(true); }
+
+void MainMenuState::signal_update_check_failed() { m_updateCheckFailed.store(true); }
 
 void MainMenuState::initialize_view_states()
 {
@@ -141,6 +145,25 @@ void MainMenuState::initialize_data_struct()
 }
 
 void MainMenuState::check_for_update() { sys::threadpool::push_job(tasks::update::check_for_update, m_dataStruct); }
+
+void MainMenuState::retry_update_check()
+{
+    // The console can still be connecting to Wi-Fi when JKSV starts.
+    static constexpr int MAX_RETRIES       = 6;
+    static constexpr uint64_t RETRY_TICKS = 10000;
+
+    if (m_updateCheckFailed.exchange(false) && m_updateRetries < MAX_RETRIES)
+    {
+        ++m_updateRetries;
+        m_updateRetryPending = true;
+        m_updateRetryTimer.start(RETRY_TICKS);
+    }
+    else if (m_updateRetryPending && m_updateRetryTimer.is_triggered())
+    {
+        m_updateRetryPending = false;
+        MainMenuState::check_for_update();
+    }
+}
 
 void MainMenuState::push_target_state()
 {

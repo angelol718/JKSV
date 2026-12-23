@@ -26,6 +26,9 @@ class StateManager
         /// @param newState Shared_ptr to state to push.
         static void push_state(std::shared_ptr<BaseState> newState);
 
+        /// @brief Destroys every state. Only meant for exiting, while the services the states use are still running.
+        static void clear() noexcept;
+
     private:
         /// @brief Private constructor so no constructing.
         StateManager() = default;

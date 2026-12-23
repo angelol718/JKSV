@@ -9,7 +9,9 @@
 #include "sys/defines.hpp"
 
 #include <array>
+#include <cstdio>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <zlib.h>
@@ -48,20 +50,22 @@ bool strings::initialize()
     const std::string stringPath = get_file_path().string();
 
     // This is in the romfs, so fslib can't touch this.
-    std::FILE *textFile = std::fopen(stringPath.c_str(), "rb");
+    // It must be closed before RomFS is unmounted. Otherwise, newlib crashes trying to close it at exit.
+    const auto closeFile = [](std::FILE *file) { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(closeFile)> textFile{std::fopen(stringPath.c_str(), "rb")};
     if (!textFile) { return false; }
 
     uLongf uncompressedSize{};
     uLongf compressedSize{};
-    const bool readFullSize = std::fread(&uncompressedSize, sizeof(uint32_t), 1, textFile) == 1;
-    const bool readCompSize = std::fread(&compressedSize, sizeof(uint32_t), 1, textFile) == 1;
+    const bool readFullSize = std::fread(&uncompressedSize, sizeof(uint32_t), 1, textFile.get()) == 1;
+    const bool readCompSize = std::fread(&compressedSize, sizeof(uint32_t), 1, textFile.get()) == 1;
     if (!readFullSize || !readCompSize) { return false; }
 
     auto readBuffer   = std::make_unique<sys::Byte[]>(compressedSize);
     auto uncompBuffer = std::make_unique<sys::Byte[]>(uncompressedSize);
     if (!readBuffer || !uncompBuffer) { return false; }
 
-    const bool goodRead = std::fread(readBuffer.get(), 1, compressedSize, textFile) == compressedSize;
+    const bool goodRead = std::fread(readBuffer.get(), 1, compressedSize, textFile.get()) == compressedSize;
     const bool decompressed =
         goodRead && uncompress(uncompBuffer.get(), &uncompressedSize, readBuffer.get(), compressedSize) == Z_OK;
     if (!goodRead || !decompressed) { return false; }

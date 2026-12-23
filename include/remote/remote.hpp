@@ -16,6 +16,9 @@ namespace remote
     /// @brief Initializes the remote service according to the config on the sdmc.
     void initialize(sys::threadpool::JobData jobData);
 
+    /// @brief Destroys the storage instance. Needs to be called before curl and the socket service exit.
+    void exit() noexcept;
+
     /// @brief Returns the pointer to the Storage instance.
     remote::Storage *get_remote_storage() noexcept;
 } // namespace remote

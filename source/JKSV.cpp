@@ -112,6 +112,11 @@ JKSV::JKSV()
 JKSV::~JKSV()
 {
     sys::threadpool::exit();
+
+    // Quitting after an update leaves states open. They, and the remote storage, need what's shut down below.
+    StateManager::clear();
+    remote::exit();
+
     config::save();
     curl::exit();
     JKSV::exit_services();

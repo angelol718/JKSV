@@ -67,6 +67,8 @@ void remote::initialize(sys::threadpool::JobData jobData)
     else if (webdavExists) { initialize_webdav(); }
 }
 
+void remote::exit() noexcept { s_storage.reset(); }
+
 void initialize_google_drive()
 {
     const int popTicks = ui::PopMessageManager::DEFAULT_TICKS;

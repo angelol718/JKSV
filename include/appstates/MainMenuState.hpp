@@ -38,6 +38,9 @@ class MainMenuState final : public BaseState
         /// @brief Allows the update task to signal it found an update.
         void signal_update_found();
 
+        /// @brief Allows the update task to signal it couldn't reach GitHub, so the check is tried again later.
+        void signal_update_check_failed();
+
         /// @brief Signals to
         static void initialize_view_states();
 
@@ -77,6 +80,18 @@ class MainMenuState final : public BaseState
         /// @brief Allows the check_for_update task to signal that an update was found (to prevent corrupted textures!)
         std::atomic_bool m_updateFound{};
 
+        /// @brief Set by the update task when the check needs to be tried again.
+        std::atomic_bool m_updateCheckFailed{};
+
+        /// @brief Whether the timer for the next update check is running.
+        bool m_updateRetryPending{};
+
+        /// @brief Number of times the update check was tried again.
+        int m_updateRetries{};
+
+        /// @brief Delay before the next update check.
+        sys::Timer m_updateRetryTimer{};
+
         /// @brief Records the size of the sm_users vector.
         static inline int sm_userCount{};
 
@@ -103,6 +118,9 @@ class MainMenuState final : public BaseState
 
         /// @brief Silently checks for an update in the background.
         void check_for_update();
+
+        /// @brief Runs the update check again after a delay if the last one couldn't reach GitHub.
+        void retry_update_check();
 
         /// @brief Pushes the target state to the vector.
         void push_target_state();

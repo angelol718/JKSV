@@ -9,7 +9,6 @@
 #include "error.hpp"
 #include "json.hpp"
 #include "logging/logger.hpp"
-#include "remote/remote.hpp"
 #include "strings/strings.hpp"
 #include "stringutil.hpp"
 #include "ui/PopMessageManager.hpp"
@@ -56,25 +55,39 @@ void tasks::update::check_for_update(sys::threadpool::JobData jobData)
     auto castData                = std::static_pointer_cast<MainMenuState::DataStruct>(jobData);
     MainMenuState *spawningState = castData->spawningState;
 
-    // Just borrow this.
-    if (!remote::has_internet_connection()) { return; }
-
+    // The request itself is the test. The system's connection status can lag behind, or stay offline if Nintendo's servers
+    // are blocked.
     curl::Handle curlHandle   = curl::new_handle();
     const std::string gitJson = get_git_json(curlHandle);
     json::Object parser       = json::new_object(json_tokener_parse, gitJson.c_str());
-    if (!parser) { return; }
-
-    json_object *tagName = json::get_object(parser, "tag_name");
-    if (!tagName) { return; }
+    json_object *tagName      = parser ? json::get_object(parser, "tag_name") : nullptr;
+    if (!tagName)
+    {
+        logger::log("Update check: no release info (HTTP %ld, %zu bytes)",
+                    curl::get_response_code(curlHandle),
+                    gitJson.length());
+        spawningState->signal_update_check_failed();
+        return;
+    }
 
     int month{}, day{}, year{};
     const char *dateString = json_object_get_string(tagName);
-    if (!get_date_as_ints(dateString, month, day, year)) { return; }
+    if (!get_date_as_ints(dateString, month, day, year))
+    {
+        logger::log("Update check: \"%s\" is not a DD/MM/YYYY tag", dateString);
+        return;
+    }
 
     const bool greaterYear     = year > builddate::YEAR;
     const bool greaterMonth    = year == builddate::YEAR && month > builddate::MONTH;
     const bool greaterDay      = year == builddate::YEAR && month == builddate::MONTH && day > builddate::DAY;
     const bool updateAvailable = greaterYear || greaterMonth || greaterDay;
+    logger::log("Update check: installed %02d/%02d/%04d, latest %s, %s",
+                builddate::DAY,
+                builddate::MONTH,
+                builddate::YEAR,
+                dateString,
+                updateAvailable ? "update available" : "up to date");
     if (updateAvailable) { spawningState->signal_update_found(); }
 }
 
@@ -245,6 +258,7 @@ static std::string get_git_json(curl::Handle &handle)
 {
     std::string response{};
     curl::prepare_get(handle);
+    curl::set_option(handle, CURLOPT_TIMEOUT, 20L); // Don't hold a pool thread on a dead connection.
     curl::set_option(handle, CURLOPT_URL, URL_GIT_API);
     curl::set_option(handle, CURLOPT_WRITEFUNCTION, curl::write_response_string);
     curl::set_option(handle, CURLOPT_WRITEDATA, &response);
